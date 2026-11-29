@@ -1,0 +1,2320 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use reqwest::StatusCode;
+use tokio::fs::OpenOptions;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::{broadcast, watch, Mutex};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+use url::Url;
+use uuid::Uuid;
+
+use crate::containers;
+use crate::cookies::{self, CookieJar};
+use crate::db::Database;
+use crate::debrid::{
+    parse_debrid_priority, AllDebridProvider, DebridProvider, RealDebridProvider, TorBoxProvider,
+};
+use crate::error::{CoreError, CoreResult};
+use crate::extractor;
+use crate::grabber::{self, MediaProbeOptions};
+use crate::hooks::{
+    self, HookEntry, HookEvent, HookExecutionResult, HookInput, HookPayload, DEFAULT_SHELL_TIMEOUT,
+};
+use crate::http::{is_browser_tls_compiled, HttpClient};
+use crate::media;
+use crate::models::{
+    ChunkRecord, Download, DownloadPriority, DownloadStatus, Package, PackageWithDownloads,
+    PasswordEntry, PluginInfo, ProgressEvent, SettingsUpdate, SettingsView, StoredSettings,
+    ToolsStatus,
+};
+use crate::packagizer::{self, PackagizerEvaluation, PackagizerRule, PackagizerRuleInput};
+use crate::plugins::PluginManager;
+
+const CANCEL_NONE: u8 = 0;
+const CANCEL_PAUSE: u8 = 1;
+const CANCEL_REMOVE: u8 = 2;
+
+const MIN_CHUNKED_SIZE: u64 = 1024;
+const SPEED_WINDOW_SECS: f64 = 2.0;
+const MAX_RATE_LIMIT_RETRIES: u32 = 8;
+const CHUNK_STAGGER_MIN_BYTES: i64 = 1_048_576;
+const CHUNK_STAGGER_STEP_MS: u64 = 200;
+
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    pub db_path: PathBuf,
+    pub default_save_dir: PathBuf,
+    pub incomplete_dir: Option<PathBuf>,
+    pub plugins_dir: PathBuf,
+    pub default_chunks: usize,
+    pub progress_interval_ms: u64,
+    pub persist_every_ticks: u64,
+    pub hook_shell_timeout: Duration,
+}
+
+impl CoreConfig {
+    pub fn default_config_dir() -> PathBuf {
+        dirs_next::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("winchr")
+    }
+
+    pub fn config_dir_for_db(db_path: &Path) -> Option<PathBuf> {
+        if db_path == Path::new(":memory:") {
+            return None;
+        }
+        match db_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => Some(parent.to_path_buf()),
+            _ => Some(PathBuf::from(".")),
+        }
+    }
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        let data_dir = Self::default_config_dir();
+        let download_dir = dirs_next::download_dir().unwrap_or_else(|| data_dir.join("downloads"));
+        let incomplete_dir = std::env::var("WINCHR_INCOMPLETE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let plugins_dir = if let Ok(env_dir) = std::env::var("WINCHR_PLUGINS_DIR") {
+            PathBuf::from(env_dir)
+        } else if Path::new("plugins").is_dir() {
+            PathBuf::from("plugins")
+        } else {
+            data_dir.join("plugins")
+        };
+
+        Self {
+            db_path: data_dir.join("winchr.db"),
+            default_save_dir: download_dir,
+            incomplete_dir,
+            plugins_dir,
+            default_chunks: 4,
+            progress_interval_ms: 250,
+            persist_every_ticks: 2,
+            hook_shell_timeout: DEFAULT_SHELL_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Default)]
+struct HookCoordinator {
+    lock: Mutex<()>,
+    fired: Mutex<HashSet<(String, &'static str)>>,
+}
+
+struct ActiveHandle {
+    run_id: Uuid,
+    token: CancellationToken,
+    cancel_reason: Arc<AtomicU8>,
+    finished_rx: watch::Receiver<bool>,
+}
+
+struct LiveChunkState {
+    record: ChunkRecord,
+    current_byte: Arc<AtomicU64>,
+    done: Arc<AtomicBool>,
+}
+
+impl LiveChunkState {
+    fn snapshot(&self) -> ChunkRecord {
+        let mut rec = self.record.clone();
+        rec.current_byte = self.current_byte.load(Ordering::Acquire);
+        rec.done = self.done.load(Ordering::Acquire);
+        rec
+    }
+}
+
+pub struct CoreEngine {
+    config: CoreConfig,
+    db: Database,
+    http_client: HttpClient,
+    tx: broadcast::Sender<ProgressEvent>,
+    active: Arc<Mutex<HashMap<String, ActiveHandle>>>,
+    cookie_jar: Arc<CookieJar>,
+    debrid_providers: Arc<RwLock<Vec<Arc<dyn DebridProvider>>>>,
+    plugin_manager: Arc<PluginManager>,
+    extracting_groups: Arc<Mutex<HashSet<String>>>,
+    hook_coordinator: Arc<HookCoordinator>,
+    clipboard_watch: Arc<AtomicBool>,
+    enable_cnl: Arc<AtomicBool>,
+}
+
+impl CoreEngine {
+    pub fn new(config: CoreConfig) -> CoreResult<Self> {
+        let db = Database::open(&config.db_path)?;
+        let recovered = db.recover_interrupted_downloads()?;
+        if recovered > 0 {
+            info!("recovered {recovered} interrupted download(s)");
+        }
+
+        let stored_settings = db.get_stored_settings_sync()?;
+        let effective_save_dir = stored_settings
+            .download_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config.default_save_dir.clone());
+        std::fs::create_dir_all(&effective_save_dir)?;
+
+        if let Some(effective_inc_dir) = stored_settings
+            .incomplete_dir
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| config.incomplete_dir.clone())
+        {
+            std::fs::create_dir_all(effective_inc_dir)?;
+        }
+
+        let initial_cookies = db.list_cookies_sync()?;
+        let cookie_jar = Arc::new(CookieJar::new(initial_cookies));
+
+        let client = reqwest::Client::builder()
+            .user_agent("winchr/0.1")
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()?;
+
+        let http_client =
+            HttpClient::new(client, Arc::clone(&cookie_jar), stored_settings.tls_profile)?;
+        let providers = build_debrid_providers(http_client.standard_client(), &stored_settings);
+        let plugin_manager = Arc::new(PluginManager::load_from_dir(
+            &config.plugins_dir,
+            http_client.clone(),
+        )?);
+        let clipboard_watch = Arc::new(AtomicBool::new(stored_settings.clipboard_watch));
+        let enable_cnl = Arc::new(AtomicBool::new(stored_settings.enable_cnl));
+        let (tx, _) = broadcast::channel(512);
+
+        Ok(Self {
+            config,
+            db,
+            http_client,
+            tx,
+            active: Arc::new(Mutex::new(HashMap::new())),
+            cookie_jar,
+            debrid_providers: Arc::new(RwLock::new(providers)),
+            plugin_manager,
+            extracting_groups: Arc::new(Mutex::new(HashSet::new())),
+            hook_coordinator: Arc::new(HookCoordinator::default()),
+            clipboard_watch,
+            enable_cnl,
+        })
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        self.http_client.standard_client()
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.config.db_path
+    }
+
+    pub fn config_dir(&self) -> Option<PathBuf> {
+        CoreConfig::config_dir_for_db(&self.config.db_path)
+    }
+
+    pub fn http_client(&self) -> &HttpClient {
+        &self.http_client
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ProgressEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn is_clipboard_watch_enabled(&self) -> bool {
+        self.clipboard_watch.load(Ordering::Acquire)
+    }
+
+    pub fn is_cnl_enabled(&self) -> bool {
+        self.enable_cnl.load(Ordering::Acquire)
+    }
+
+    pub async fn set_clipboard_watch(&self, enabled: bool) -> CoreResult<bool> {
+        self.update_settings(SettingsUpdate {
+            clipboard_watch: Some(enabled),
+            ..SettingsUpdate::default()
+        })
+        .await?;
+        Ok(enabled)
+    }
+
+    pub fn default_download_root(&self) -> PathBuf {
+        self.db
+            .get_stored_settings_sync()
+            .ok()
+            .and_then(|s| s.download_dir.map(PathBuf::from))
+            .unwrap_or_else(|| self.config.default_save_dir.clone())
+    }
+
+    pub async fn detect_tools(&self) -> CoreResult<ToolsStatus> {
+        let stored = self.db.get_stored_settings().await?;
+        let (seven_zip, unrar) = extractor::detect_archive_tools();
+        let media_tools =
+            media::detect_media_tools(stored.ytdlp_path.as_deref(), stored.ffmpeg_path.as_deref());
+        Ok(ToolsStatus {
+            seven_zip,
+            unrar,
+            ytdlp: media_tools.ytdlp,
+            ffmpeg: media_tools.ffmpeg,
+            browser_tls_compiled: is_browser_tls_compiled(),
+        })
+    }
+
+    pub fn list_plugins(&self) -> Vec<PluginInfo> {
+        self.plugin_manager.list_plugins()
+    }
+
+    pub fn reload_plugins(&self) -> CoreResult<usize> {
+        self.plugin_manager.reload()
+    }
+
+    pub async fn list_passwords(&self) -> CoreResult<Vec<PasswordEntry>> {
+        self.db.list_passwords().await
+    }
+
+    pub async fn add_password(&self, password: String) -> CoreResult<PasswordEntry> {
+        self.db.add_password(password).await
+    }
+
+    pub async fn remove_password(&self, id: &str) -> CoreResult<bool> {
+        self.db.remove_password(id.to_string()).await
+    }
+
+    pub async fn get_settings(&self) -> CoreResult<SettingsView> {
+        let stored = self.db.get_stored_settings().await?;
+        Ok(self.settings_to_view(&stored))
+    }
+
+    pub async fn update_settings(&self, update: SettingsUpdate) -> CoreResult<SettingsView> {
+        if let Some(ref dir) = update.download_dir {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                tokio::fs::create_dir_all(trimmed).await?;
+            }
+        }
+        if let Some(ref inc_dir) = update.incomplete_dir {
+            let trimmed = inc_dir.trim();
+            if !trimmed.is_empty() {
+                tokio::fs::create_dir_all(trimmed).await?;
+            }
+        }
+        let stored = self.db.update_settings(update).await?;
+        self.clipboard_watch
+            .store(stored.clipboard_watch, Ordering::Release);
+        self.enable_cnl.store(stored.enable_cnl, Ordering::Release);
+        self.http_client.set_profile(stored.tls_profile);
+        let new_providers = build_debrid_providers(self.http_client.standard_client(), &stored);
+        if let Ok(mut guard) = self.debrid_providers.write() {
+            *guard = new_providers;
+        }
+        Ok(self.settings_to_view(&stored))
+    }
+
+    pub async fn import_cookies(&self, raw_netscape_text: &str) -> CoreResult<usize> {
+        let parsed = cookies::parse_netscape_cookies(raw_netscape_text);
+        let imported = self.db.upsert_cookies(parsed).await?;
+        let all = self.db.list_cookies().await?;
+        self.cookie_jar.replace(all);
+        Ok(imported)
+    }
+
+    pub async fn clear_cookies(&self) -> CoreResult<()> {
+        self.db.clear_cookies().await?;
+        self.cookie_jar.clear();
+        Ok(())
+    }
+
+    pub fn cookies_count(&self) -> usize {
+        self.cookie_jar.len()
+    }
+
+    pub async fn list_packages(&self) -> CoreResult<Vec<PackageWithDownloads>> {
+        self.db.list_packages_with_downloads().await
+    }
+
+    pub async fn list_rules(&self) -> CoreResult<Vec<PackagizerRule>> {
+        self.db.list_packagizer_rules().await
+    }
+
+    pub async fn create_rule(&self, input: PackagizerRuleInput) -> CoreResult<PackagizerRule> {
+        self.db
+            .create_packagizer_rule(input, unix_timestamp_secs())
+            .await
+    }
+
+    pub async fn import_rules(
+        &self,
+        inputs: Vec<PackagizerRuleInput>,
+        replace: bool,
+    ) -> CoreResult<Vec<PackagizerRule>> {
+        self.db
+            .import_packagizer_rules(inputs, replace, unix_timestamp_secs())
+            .await
+    }
+
+    pub async fn update_rule(
+        &self,
+        id: &str,
+        input: PackagizerRuleInput,
+    ) -> CoreResult<PackagizerRule> {
+        self.db.update_packagizer_rule(id.to_string(), input).await
+    }
+
+    pub async fn delete_rule(&self, id: &str) -> CoreResult<bool> {
+        self.db.delete_packagizer_rule(id.to_string()).await
+    }
+
+    pub async fn test_rules(
+        &self,
+        sample_url: &str,
+        sample_filename: Option<&str>,
+        sample_size: Option<u64>,
+    ) -> CoreResult<PackagizerEvaluation> {
+        let rules = self.db.list_packagizer_rules().await?;
+        let stored = self.db.get_stored_settings().await?;
+        let default_dir = stored
+            .download_dir
+            .unwrap_or_else(|| self.config.default_save_dir.to_string_lossy().into_owned());
+        Ok(packagizer::test_rules(
+            &rules,
+            sample_url,
+            sample_filename,
+            sample_size,
+            &default_dir,
+        ))
+    }
+
+    pub async fn list_hooks(&self) -> CoreResult<Vec<HookEntry>> {
+        self.db.list_hooks().await
+    }
+
+    pub async fn create_hook(&self, input: HookInput) -> CoreResult<HookEntry> {
+        self.db.create_hook(input).await
+    }
+
+    pub async fn delete_hook(&self, id: &str) -> CoreResult<bool> {
+        self.db.delete_hook(id.to_string()).await
+    }
+
+    pub async fn test_hook(&self, id: &str) -> CoreResult<HookExecutionResult> {
+        let hook = self
+            .db
+            .get_hook(id.to_string())
+            .await?
+            .ok_or_else(|| CoreError::NotFound(format!("hook {id} not found")))?;
+        let payload = HookPayload {
+            event: hook.event,
+            package_id: "test-package".to_string(),
+            package_name: "winchr Hook Test".to_string(),
+            save_dir: self.default_download_root().to_string_lossy().into_owned(),
+            files: vec!["sample_release.bin".to_string()],
+        };
+        Ok(hooks::execute_hook(
+            self.http_client.standard_client(),
+            &hook,
+            &payload,
+            self.config.hook_shell_timeout,
+        )
+        .await)
+    }
+
+    pub async fn grab_container(
+        &self,
+        bytes: &[u8],
+        filename_hint: Option<&str>,
+        auto_start: bool,
+    ) -> CoreResult<PackageWithDownloads> {
+        let parsed = containers::parse_container_bytes(
+            self.http_client.standard_client(),
+            bytes,
+            filename_hint,
+        )
+        .await?;
+        self.grab_urls_with_full_options(
+            parsed.urls,
+            parsed.package_name,
+            None,
+            auto_start,
+            false,
+            parsed.passwords,
+        )
+        .await
+    }
+
+    fn settings_to_view(&self, stored: &StoredSettings) -> SettingsView {
+        SettingsView {
+            download_dir: stored
+                .download_dir
+                .clone()
+                .unwrap_or_else(|| self.config.default_save_dir.to_string_lossy().into_owned()),
+            incomplete_dir: stored.incomplete_dir.clone().or_else(|| {
+                self.config
+                    .incomplete_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }),
+            default_chunks: stored.default_chunks.unwrap_or(self.config.default_chunks),
+            real_debrid_configured: stored.real_debrid_key.is_some(),
+            real_debrid_hint: stored.real_debrid_key.as_deref().map(mask_secret_hint),
+            torbox_configured: stored.torbox_key.is_some(),
+            torbox_hint: stored.torbox_key.as_deref().map(mask_secret_hint),
+            alldebrid_configured: stored.alldebrid_key.is_some(),
+            alldebrid_hint: stored.alldebrid_key.as_deref().map(mask_secret_hint),
+            debrid_priority: stored.debrid_priority.clone(),
+            debrid_no_free_fallback: stored.debrid_no_free_fallback,
+            cookies_count: self.cookie_jar.len(),
+            delete_after_extract: stored.delete_after_extract,
+            ytdlp_path: stored.ytdlp_path.clone(),
+            ffmpeg_path: stored.ffmpeg_path.clone(),
+            clipboard_watch: stored.clipboard_watch,
+            enable_cnl: stored.enable_cnl,
+            tls_profile: stored.tls_profile,
+            browser_tls_compiled: is_browser_tls_compiled(),
+        }
+    }
+
+    fn snapshot_debrid_providers(&self) -> Vec<Arc<dyn DebridProvider>> {
+        self.debrid_providers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn grab_urls(
+        &self,
+        urls: Vec<String>,
+        package_name: Option<String>,
+        save_dir: Option<String>,
+        auto_start: bool,
+    ) -> CoreResult<PackageWithDownloads> {
+        self.grab_urls_with_full_options(
+            urls,
+            package_name,
+            save_dir,
+            auto_start,
+            false,
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub async fn grab_urls_with_options(
+        &self,
+        urls: Vec<String>,
+        package_name: Option<String>,
+        save_dir: Option<String>,
+        auto_start: bool,
+        media: bool,
+    ) -> CoreResult<PackageWithDownloads> {
+        self.grab_urls_with_full_options(
+            urls,
+            package_name,
+            save_dir,
+            auto_start,
+            media,
+            Vec::new(),
+        )
+        .await
+    }
+
+    pub async fn grab_urls_with_full_options(
+        &self,
+        urls: Vec<String>,
+        package_name: Option<String>,
+        save_dir: Option<String>,
+        auto_start: bool,
+        media: bool,
+        explicit_passwords: Vec<String>,
+    ) -> CoreResult<PackageWithDownloads> {
+        let cleaned_urls: Vec<String> = urls
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+
+        if cleaned_urls.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "at least one URL is required".to_string(),
+            ));
+        }
+
+        let stored_settings = self.db.get_stored_settings().await?;
+        let media_opts = MediaProbeOptions {
+            force_media: media,
+            ytdlp_path: stored_settings.ytdlp_path.clone(),
+            ffmpeg_path: stored_settings.ffmpeg_path.clone(),
+            debrid_no_free_fallback: stored_settings.debrid_no_free_fallback,
+        };
+
+        let providers = self.snapshot_debrid_providers();
+        let mut probed = grabber::probe_urls_with_context(
+            &self.http_client,
+            &cleaned_urls,
+            Some(&self.cookie_jar),
+            &providers,
+            Some(&self.plugin_manager),
+            Some(&media_opts),
+        )
+        .await;
+
+        let default_dir = stored_settings
+            .download_dir
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config.default_save_dir.clone());
+
+        let initial_pkg_name = grabber::derive_package_name(&probed, package_name.as_deref());
+        let base_save_dir = save_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(default_dir);
+        let base_save_dir_str = base_save_dir.to_string_lossy().into_owned();
+
+        let rules = self.db.list_packagizer_rules().await.unwrap_or_default();
+        let mut matched_pkg_name: Option<String> = None;
+        let mut matched_save_dir: Option<String> = None;
+        let mut item_meta: Vec<(bool, DownloadPriority, bool)> = Vec::with_capacity(probed.len());
+
+        for item in &mut probed {
+            let eval = packagizer::evaluate_rules(
+                &rules,
+                &item.url,
+                &item.filename,
+                &initial_pkg_name,
+                &base_save_dir_str,
+                item.total_bytes,
+            );
+            if !eval.matched_rule_ids.is_empty() {
+                item.filename = eval.filename;
+                if package_name.is_none()
+                    && matched_pkg_name.is_none()
+                    && eval.package_name != initial_pkg_name
+                {
+                    matched_pkg_name = Some(eval.package_name);
+                }
+                if save_dir.is_none()
+                    && matched_save_dir.is_none()
+                    && eval.save_dir != base_save_dir_str
+                {
+                    matched_save_dir = Some(eval.save_dir);
+                }
+            }
+            item_meta.push((eval.auto_extract, eval.priority, eval.disabled));
+        }
+        grabber::deduplicate_filenames(&mut probed);
+
+        let pkg_name = matched_pkg_name.unwrap_or(initial_pkg_name);
+        let resolved_save_dir = matched_save_dir.map(PathBuf::from).unwrap_or(base_save_dir);
+        if let Err(err) = tokio::fs::create_dir_all(&resolved_save_dir).await {
+            warn!(
+                "failed creating package save directory {}: {err}",
+                resolved_save_dir.display()
+            );
+        }
+
+        let mut cleaned_passwords = Vec::new();
+        for pw in explicit_passwords {
+            let trimmed = pw.trim();
+            if !trimmed.is_empty() && !cleaned_passwords.iter().any(|p| p == trimmed) {
+                cleaned_passwords.push(trimmed.to_string());
+            }
+        }
+
+        let now = unix_timestamp_secs();
+        let package = Package {
+            id: Uuid::new_v4().to_string(),
+            name: pkg_name,
+            save_dir: resolved_save_dir.to_string_lossy().into_owned(),
+            created_at: now,
+            explicit_passwords: cleaned_passwords,
+        };
+
+        let mut downloads = Vec::with_capacity(probed.len());
+        for (idx, (item, (auto_extract, priority, disabled))) in
+            probed.into_iter().zip(item_meta).enumerate()
+        {
+            let status = if item.online {
+                DownloadStatus::Grabbed
+            } else if item.debrid_failed {
+                DownloadStatus::DebridFailed
+            } else {
+                DownloadStatus::Offline
+            };
+            downloads.push(Download {
+                id: Uuid::new_v4().to_string(),
+                package_id: package.id.clone(),
+                url: item.url,
+                filename: item.filename,
+                total_bytes: item.total_bytes,
+                downloaded_bytes: 0,
+                status,
+                supports_range: item.supports_range,
+                error: item.error,
+                created_at: now + idx as i64,
+                headers: item.headers,
+                is_media: item.is_media,
+                media_formats: item.media_formats,
+                selected_format: item.selected_format,
+                auto_extract,
+                priority,
+                disabled,
+            });
+        }
+
+        self.db
+            .insert_package_with_downloads(package.clone(), downloads.clone())
+            .await?;
+
+        for dl in &downloads {
+            let _ = self.tx.send(ProgressEvent {
+                download_id: dl.id.clone(),
+                downloaded_bytes: dl.downloaded_bytes,
+                total_bytes: dl.total_bytes,
+                speed_bps: 0,
+                eta_secs: None,
+                status: dl.status,
+                error: dl.error.clone(),
+            });
+        }
+
+        if auto_start {
+            let mut to_start: Vec<&Download> = downloads
+                .iter()
+                .filter(|dl| dl.status == DownloadStatus::Grabbed && !dl.disabled)
+                .collect();
+            to_start.sort_by_key(|a| std::cmp::Reverse(a.priority));
+            for dl in to_start {
+                if let Err(e) = self.start_download(&dl.id).await {
+                    warn!("failed to auto-start {}: {e}", dl.id);
+                }
+            }
+            let updated_packages = self.db.list_packages_with_downloads().await?;
+            if let Some(pkg) = updated_packages
+                .into_iter()
+                .find(|p| p.package.id == package.id)
+            {
+                return Ok(pkg);
+            }
+        }
+
+        Ok(PackageWithDownloads { package, downloads })
+    }
+
+    pub async fn start_download(&self, download_id: &str) -> CoreResult<()> {
+        self.start_download_with_format(download_id, None).await
+    }
+
+    pub async fn start_download_with_format(
+        &self,
+        download_id: &str,
+        format_id: Option<String>,
+    ) -> CoreResult<()> {
+        {
+            let guard = self.active.lock().await;
+            if guard.contains_key(download_id) {
+                return Ok(());
+            }
+        }
+
+        let (mut download, save_dir) = self
+            .db
+            .get_download_with_save_dir(download_id.to_string())
+            .await?;
+
+        if let Some(fid) = format_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            if download.is_media {
+                self.db
+                    .update_selected_format(download.id.clone(), fid.clone())
+                    .await?;
+                download.selected_format = Some(fid);
+            }
+        }
+
+        if matches!(
+            download.status,
+            DownloadStatus::Completed | DownloadStatus::Extracted
+        ) {
+            return Ok(());
+        }
+
+        if matches!(
+            download.status,
+            DownloadStatus::Offline | DownloadStatus::DebridFailed
+        ) {
+            let stored = self.db.get_stored_settings().await.unwrap_or_default();
+            let media_opts = MediaProbeOptions {
+                force_media: download.is_media,
+                ytdlp_path: stored.ytdlp_path,
+                ffmpeg_path: stored.ffmpeg_path,
+                debrid_no_free_fallback: stored.debrid_no_free_fallback,
+            };
+            let providers = self.snapshot_debrid_providers();
+            let mut items = grabber::probe_url_expanding_with_context(
+                &self.http_client,
+                &download.url,
+                Some(&self.cookie_jar),
+                &providers,
+                Some(&self.plugin_manager),
+                Some(&media_opts),
+            )
+            .await;
+            let reprobed = items.pop().unwrap_or(crate::models::ProbedUrl {
+                url: download.url.clone(),
+                filename: download.filename.clone(),
+                total_bytes: None,
+                supports_range: false,
+                online: false,
+                error: Some("download is offline".to_string()),
+                debrid_failed: false,
+                headers: None,
+                is_media: download.is_media,
+                media_formats: Vec::new(),
+                selected_format: None,
+            });
+            if !reprobed.online {
+                let fail_status = if reprobed.debrid_failed {
+                    DownloadStatus::DebridFailed
+                } else {
+                    DownloadStatus::Offline
+                };
+                self.db
+                    .update_probed_download(
+                        download.id.clone(),
+                        reprobed.filename,
+                        reprobed.total_bytes,
+                        reprobed.supports_range,
+                        fail_status,
+                        reprobed.error.clone(),
+                    )
+                    .await?;
+                return Err(CoreError::InvalidState(
+                    reprobed
+                        .error
+                        .unwrap_or_else(|| "download is offline".to_string()),
+                ));
+            }
+            self.db
+                .update_probed_download(
+                    download.id.clone(),
+                    reprobed.filename.clone(),
+                    reprobed.total_bytes,
+                    reprobed.supports_range,
+                    DownloadStatus::Grabbed,
+                    None,
+                )
+                .await?;
+            download.filename = reprobed.filename;
+            download.total_bytes = reprobed.total_bytes;
+            download.supports_range = reprobed.supports_range;
+            download.status = DownloadStatus::Grabbed;
+            download.error = None;
+        }
+
+        let mut active_guard = self.active.lock().await;
+        if active_guard.contains_key(download_id) {
+            return Ok(());
+        }
+
+        let run_id = Uuid::new_v4();
+        let token = CancellationToken::new();
+        let cancel_reason = Arc::new(AtomicU8::new(CANCEL_NONE));
+        let (finished_tx, finished_rx) = watch::channel(false);
+
+        active_guard.insert(
+            download.id.clone(),
+            ActiveHandle {
+                run_id,
+                token: token.clone(),
+                cancel_reason: Arc::clone(&cancel_reason),
+                finished_rx,
+            },
+        );
+        drop(active_guard);
+
+        self.db
+            .update_download_status(
+                download.id.clone(),
+                DownloadStatus::Queued,
+                None,
+                None,
+                Some(None),
+            )
+            .await?;
+
+        let _ = self.tx.send(ProgressEvent {
+            download_id: download.id.clone(),
+            downloaded_bytes: download.downloaded_bytes,
+            total_bytes: download.total_bytes,
+            speed_bps: 0,
+            eta_secs: compute_eta(download.downloaded_bytes, download.total_bytes, 0),
+            status: DownloadStatus::Queued,
+            error: None,
+        });
+
+        let db = self.db.clone();
+        let http_client = self.http_client.clone();
+        let tx = self.tx.clone();
+        let active_map = Arc::clone(&self.active);
+        let cookie_jar = Arc::clone(&self.cookie_jar);
+        let extracting_groups = Arc::clone(&self.extracting_groups);
+        let hook_coordinator = Arc::clone(&self.hook_coordinator);
+        let mut config = self.config.clone();
+        if let Ok(stored) = self.db.get_stored_settings().await {
+            if let Some(chunks) = stored.default_chunks {
+                config.default_chunks = chunks;
+            }
+            if let Some(inc) = stored.incomplete_dir {
+                config.incomplete_dir = Some(PathBuf::from(inc));
+            }
+        }
+
+        tokio::spawn(async move {
+            run_download_task(
+                download,
+                PathBuf::from(save_dir),
+                config,
+                db,
+                http_client,
+                cookie_jar,
+                tx,
+                token,
+                cancel_reason,
+                extracting_groups,
+                hook_coordinator,
+            )
+            .await;
+
+            let mut guard = active_map.lock().await;
+            guard.retain(|_, h| h.run_id != run_id);
+            let _ = finished_tx.send(true);
+        });
+
+        Ok(())
+    }
+
+    pub async fn pause_download(&self, download_id: &str) -> CoreResult<()> {
+        let maybe_rx = {
+            let guard = self.active.lock().await;
+            if let Some(handle) = guard.get(download_id) {
+                handle.cancel_reason.store(CANCEL_PAUSE, Ordering::Release);
+                handle.token.cancel();
+                Some(handle.finished_rx.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut rx) = maybe_rx {
+            let _ = rx.wait_for(|&done| done).await;
+            return Ok(());
+        }
+
+        let (download, _) = self
+            .db
+            .get_download_with_save_dir(download_id.to_string())
+            .await?;
+
+        if matches!(
+            download.status,
+            DownloadStatus::Queued | DownloadStatus::Downloading
+        ) {
+            self.db
+                .update_download_status(
+                    download_id.to_string(),
+                    DownloadStatus::Paused,
+                    None,
+                    None,
+                    None,
+                )
+                .await?;
+            let _ = self.tx.send(ProgressEvent {
+                download_id: download.id,
+                downloaded_bytes: download.downloaded_bytes,
+                total_bytes: download.total_bytes,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Paused,
+                error: None,
+            });
+        }
+
+        Ok(())
+    }
+
+    pub async fn remove_download(&self, download_id: &str) -> CoreResult<()> {
+        let maybe_rx = {
+            let guard = self.active.lock().await;
+            if let Some(handle) = guard.get(download_id) {
+                handle.cancel_reason.store(CANCEL_REMOVE, Ordering::Release);
+                handle.token.cancel();
+                Some(handle.finished_rx.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(mut rx) = maybe_rx {
+            let _ = rx.wait_for(|&done| done).await;
+        }
+
+        let removed = self.db.remove_download(download_id.to_string()).await?;
+        if !removed {
+            return Err(CoreError::NotFound(format!(
+                "download {download_id} not found"
+            )));
+        }
+
+        let _ = self.tx.send(ProgressEvent {
+            download_id: download_id.to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            speed_bps: 0,
+            eta_secs: None,
+            status: DownloadStatus::Removed,
+            error: None,
+        });
+
+        Ok(())
+    }
+
+    pub async fn shutdown(&self) {
+        let receivers: Vec<watch::Receiver<bool>> = {
+            let guard = self.active.lock().await;
+            guard
+                .values()
+                .map(|h| {
+                    h.cancel_reason.store(CANCEL_PAUSE, Ordering::Release);
+                    h.token.cancel();
+                    h.finished_rx.clone()
+                })
+                .collect()
+        };
+
+        for mut rx in receivers {
+            let _ = rx.wait_for(|&done| done).await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_download_task(
+    download: Download,
+    save_dir: PathBuf,
+    config: CoreConfig,
+    db: Database,
+    http_client: HttpClient,
+    cookie_jar: Arc<CookieJar>,
+    tx: broadcast::Sender<ProgressEvent>,
+    token: CancellationToken,
+    cancel_reason: Arc<AtomicU8>,
+    extracting_groups: Arc<Mutex<HashSet<String>>>,
+    hook_coordinator: Arc<HookCoordinator>,
+) {
+    let download_id = download.id.clone();
+
+    match execute_download(
+        &download,
+        &save_dir,
+        &config,
+        &db,
+        &http_client,
+        &cookie_jar,
+        &tx,
+        &token,
+        &cancel_reason,
+    )
+    .await
+    {
+        Ok(true) => {
+            let pkg_id = download.package_id.clone();
+            let extracted_ok =
+                maybe_trigger_extraction(download, save_dir, db.clone(), tx, extracting_groups)
+                    .await;
+            maybe_fire_package_hooks(
+                &pkg_id,
+                &db,
+                http_client.standard_client(),
+                config.hook_shell_timeout,
+                &hook_coordinator,
+                extracted_ok,
+            )
+            .await;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            if !token.is_cancelled() {
+                warn!("download {download_id} failed: {err}");
+                let _ = db
+                    .update_download_status(
+                        download_id.clone(),
+                        DownloadStatus::Failed,
+                        None,
+                        None,
+                        Some(Some(err.to_string())),
+                    )
+                    .await;
+                let current = db.get_download_with_save_dir(download_id.clone()).await;
+                let (downloaded_bytes, total_bytes) = match current {
+                    Ok((dl, _)) => (dl.downloaded_bytes, dl.total_bytes),
+                    Err(_) => (download.downloaded_bytes, download.total_bytes),
+                };
+                let _ = tx.send(ProgressEvent {
+                    download_id,
+                    downloaded_bytes,
+                    total_bytes,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: DownloadStatus::Failed,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_download(
+    download: &Download,
+    save_dir: &Path,
+    config: &CoreConfig,
+    db: &Database,
+    http_client: &HttpClient,
+    cookie_jar: &Arc<CookieJar>,
+    tx: &broadcast::Sender<ProgressEvent>,
+    token: &CancellationToken,
+    cancel_reason: &Arc<AtomicU8>,
+) -> CoreResult<bool> {
+    if download.is_media {
+        let stored = db.get_stored_settings().await.unwrap_or_default();
+        let tools =
+            media::detect_media_tools(stored.ytdlp_path.as_deref(), stored.ffmpeg_path.as_deref());
+        let ytdlp_bin = tools.ytdlp.ok_or_else(|| {
+            CoreError::Protocol("yt-dlp executable not found on PATH or in settings".to_string())
+        })?;
+
+        db.update_download_status(
+            download.id.clone(),
+            DownloadStatus::Downloading,
+            Some(download.downloaded_bytes),
+            None,
+            Some(None),
+        )
+        .await?;
+        let _ = tx.send(ProgressEvent {
+            download_id: download.id.clone(),
+            downloaded_bytes: download.downloaded_bytes,
+            total_bytes: download.total_bytes,
+            speed_bps: 0,
+            eta_secs: None,
+            status: DownloadStatus::Downloading,
+            error: None,
+        });
+
+        let media_work_dir = match config.incomplete_dir.as_ref() {
+            Some(inc) => {
+                let d = inc.join(&download.package_id).join(&download.id);
+                tokio::fs::create_dir_all(&d).await?;
+                d
+            }
+            None => save_dir.to_path_buf(),
+        };
+
+        let (dl_bytes, tot_bytes) = media::run_ytdlp_download(
+            download,
+            &media_work_dir,
+            &ytdlp_bin,
+            tools.ffmpeg.as_deref(),
+            cookie_jar,
+            tx,
+            token,
+        )
+        .await?;
+
+        if token.is_cancelled() {
+            let reason = cancel_reason.load(Ordering::Acquire);
+            if reason != CANCEL_REMOVE {
+                db.update_download_status(
+                    download.id.clone(),
+                    DownloadStatus::Paused,
+                    Some(dl_bytes),
+                    Some(tot_bytes),
+                    None,
+                )
+                .await?;
+                let _ = tx.send(ProgressEvent {
+                    download_id: download.id.clone(),
+                    downloaded_bytes: dl_bytes,
+                    total_bytes: tot_bytes,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    status: DownloadStatus::Paused,
+                    error: None,
+                });
+            } else if media_work_dir != save_dir {
+                let _ = tokio::fs::remove_dir_all(&media_work_dir).await;
+            }
+            return Ok(false);
+        }
+
+        if media_work_dir != save_dir {
+            tokio::fs::create_dir_all(save_dir).await?;
+            let mut entries = tokio::fs::read_dir(&media_work_dir).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.metadata().await.map(|m| m.is_file()).unwrap_or(false) {
+                    let dst = save_dir.join(entry.file_name());
+                    promote_file_atomically(&entry.path(), &dst).await?;
+                }
+            }
+            let _ = tokio::fs::remove_dir_all(&media_work_dir).await;
+            if let Some(pkg_inc_dir) = media_work_dir.parent() {
+                let _ = tokio::fs::remove_dir(pkg_inc_dir).await;
+            }
+        }
+
+        let resolved_total = tot_bytes.or(Some(dl_bytes));
+        db.update_download_status(
+            download.id.clone(),
+            DownloadStatus::Completed,
+            Some(dl_bytes),
+            Some(resolved_total),
+            Some(None),
+        )
+        .await?;
+        let _ = tx.send(ProgressEvent {
+            download_id: download.id.clone(),
+            downloaded_bytes: dl_bytes,
+            total_bytes: resolved_total,
+            speed_bps: 0,
+            eta_secs: Some(0),
+            status: DownloadStatus::Completed,
+            error: None,
+        });
+        return Ok(true);
+    }
+
+    let mut current_download = download.clone();
+    match execute_download_once(
+        &current_download,
+        save_dir,
+        config,
+        db,
+        http_client,
+        tx,
+        token,
+        cancel_reason,
+    )
+    .await
+    {
+        Err(CoreError::RangeIgnored)
+            if current_download.supports_range && !token.is_cancelled() =>
+        {
+            warn!(
+                "server ignored Range header for {}, falling back to single-chunk stream",
+                current_download.id
+            );
+            current_download.supports_range = false;
+            current_download.downloaded_bytes = 0;
+            db.set_supports_range(current_download.id.clone(), false)
+                .await?;
+            db.replace_chunks(current_download.id.clone(), Vec::new())
+                .await?;
+            execute_download_once(
+                &current_download,
+                save_dir,
+                config,
+                db,
+                http_client,
+                tx,
+                token,
+                cancel_reason,
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_download_once(
+    download: &Download,
+    save_dir: &Path,
+    config: &CoreConfig,
+    db: &Database,
+    http_client: &HttpClient,
+    tx: &broadcast::Sender<ProgressEvent>,
+    token: &CancellationToken,
+    cancel_reason: &Arc<AtomicU8>,
+) -> CoreResult<bool> {
+    tokio::fs::create_dir_all(save_dir).await?;
+    let work_dir = match config.incomplete_dir.as_ref() {
+        Some(inc) => {
+            let pkg_inc = inc.join(&download.package_id);
+            tokio::fs::create_dir_all(&pkg_inc).await?;
+            pkg_inc
+        }
+        None => save_dir.to_path_buf(),
+    };
+    let target_path = work_dir.join(&download.filename);
+    let final_path = save_dir.join(&download.filename);
+
+    let (chunk_records, initial_downloaded) =
+        prepare_chunks(download, &target_path, config.default_chunks, db).await?;
+
+    if download.total_bytes == Some(0) {
+        if target_path != final_path {
+            promote_file_atomically(&target_path, &final_path).await?;
+            let _ = tokio::fs::remove_dir(&work_dir).await;
+        }
+        db.update_download_status(
+            download.id.clone(),
+            DownloadStatus::Completed,
+            Some(0),
+            Some(Some(0)),
+            Some(None),
+        )
+        .await?;
+        let _ = tx.send(ProgressEvent {
+            download_id: download.id.clone(),
+            downloaded_bytes: 0,
+            total_bytes: Some(0),
+            speed_bps: 0,
+            eta_secs: Some(0),
+            status: DownloadStatus::Completed,
+            error: None,
+        });
+        return Ok(true);
+    }
+
+    db.update_download_status(
+        download.id.clone(),
+        DownloadStatus::Downloading,
+        Some(initial_downloaded),
+        None,
+        Some(None),
+    )
+    .await?;
+
+    let _ = tx.send(ProgressEvent {
+        download_id: download.id.clone(),
+        downloaded_bytes: initial_downloaded,
+        total_bytes: download.total_bytes,
+        speed_bps: 0,
+        eta_secs: compute_eta(initial_downloaded, download.total_bytes, 0),
+        status: DownloadStatus::Downloading,
+        error: None,
+    });
+
+    let live_chunks: Vec<LiveChunkState> = chunk_records
+        .into_iter()
+        .map(|record| {
+            let current_byte = Arc::new(AtomicU64::new(record.current_byte));
+            let done = Arc::new(AtomicBool::new(record.done));
+            LiveChunkState {
+                record,
+                current_byte,
+                done,
+            }
+        })
+        .collect();
+
+    let discovered_total = Arc::new(AtomicI64::new(
+        download.total_bytes.map(|v| v as i64).unwrap_or(-1),
+    ));
+
+    let num_chunks = live_chunks.len();
+    let chunk_group_token = token.child_token();
+    let mut join_set: JoinSet<CoreResult<()>> = JoinSet::new();
+
+    for chunk in &live_chunks {
+        if chunk.done.load(Ordering::Acquire) {
+            continue;
+        }
+        let client_clone = http_client.clone();
+        let url = download.url.clone();
+        let custom_headers = download.headers.clone();
+        let path = target_path.clone();
+        let record = chunk.record.clone();
+        let current_byte = Arc::clone(&chunk.current_byte);
+        let done = Arc::clone(&chunk.done);
+        let total_atomic = Arc::clone(&discovered_total);
+        let chunk_token = chunk_group_token.clone();
+        let supports_range = download.supports_range;
+
+        join_set.spawn(async move {
+            download_chunk(
+                client_clone,
+                url,
+                custom_headers,
+                path,
+                record,
+                num_chunks,
+                supports_range,
+                current_byte,
+                done,
+                total_atomic,
+                chunk_token,
+            )
+            .await
+        });
+    }
+
+    let mut speed_samples: VecDeque<(Instant, u64)> = VecDeque::new();
+    speed_samples.push_back((Instant::now(), initial_downloaded));
+    let mut tick_count: u64 = 0;
+    let mut ticker =
+        tokio::time::interval(Duration::from_millis(config.progress_interval_ms.max(50)));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut first_error: Option<CoreError> = None;
+
+    loop {
+        if join_set.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            _ = token.cancelled() => {
+                // Child token is already cancelled because chunk_group_token is a child of token.
+                break;
+            }
+            res = join_set.join_next() => {
+                match res {
+                    Some(Ok(Ok(()))) => {}
+                    Some(Ok(Err(err))) => {
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                            chunk_group_token.cancel();
+                        }
+                    }
+                    Some(Err(join_err)) => {
+                        if first_error.is_none() {
+                            first_error = Some(CoreError::Task(format!("chunk task panicked: {join_err}")));
+                            chunk_group_token.cancel();
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = ticker.tick() => {
+                tick_count += 1;
+                let downloaded_bytes = compute_downloaded_bytes(&live_chunks);
+                let total_bytes = read_discovered_total(&discovered_total);
+                let now = Instant::now();
+                speed_samples.push_back((now, downloaded_bytes));
+                while let Some((ts, _)) = speed_samples.front() {
+                    if now.duration_since(*ts).as_secs_f64() > SPEED_WINDOW_SECS && speed_samples.len() > 2 {
+                        speed_samples.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+
+                let speed_bps = compute_speed(&speed_samples);
+                let eta_secs = compute_eta(downloaded_bytes, total_bytes, speed_bps);
+
+                let _ = tx.send(ProgressEvent {
+                    download_id: download.id.clone(),
+                    downloaded_bytes,
+                    total_bytes,
+                    speed_bps,
+                    eta_secs,
+                    status: DownloadStatus::Downloading,
+                    error: None,
+                });
+
+                if tick_count.is_multiple_of(config.persist_every_ticks.max(1)) {
+                    let snapshots: Vec<ChunkRecord> = live_chunks.iter().map(LiveChunkState::snapshot).collect();
+                    if let Err(e) = db
+                        .update_download_progress_and_chunks(
+                            download.id.clone(),
+                            downloaded_bytes,
+                            total_bytes,
+                            snapshots,
+                        )
+                        .await
+                    {
+                        warn!("failed to persist periodic chunk progress for {}: {e}", download.id);
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain any remaining chunk tasks after cancellation or error so all file handles flush and close.
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Err(err)) = res {
+            if first_error.is_none() && !token.is_cancelled() {
+                first_error = Some(err);
+            }
+        }
+    }
+
+    let final_snapshots: Vec<ChunkRecord> =
+        live_chunks.iter().map(LiveChunkState::snapshot).collect();
+    let final_downloaded = compute_downloaded_bytes(&live_chunks);
+    let final_total = read_discovered_total(&discovered_total);
+
+    if token.is_cancelled() {
+        let reason = cancel_reason.load(Ordering::Acquire);
+        if reason != CANCEL_REMOVE {
+            db.update_download_progress_and_chunks(
+                download.id.clone(),
+                final_downloaded,
+                final_total,
+                final_snapshots,
+            )
+            .await?;
+            db.update_download_status(
+                download.id.clone(),
+                DownloadStatus::Paused,
+                Some(final_downloaded),
+                Some(final_total),
+                None,
+            )
+            .await?;
+
+            let _ = tx.send(ProgressEvent {
+                download_id: download.id.clone(),
+                downloaded_bytes: final_downloaded,
+                total_bytes: final_total,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Paused,
+                error: None,
+            });
+        }
+        return Ok(false);
+    }
+
+    if let Some(err) = first_error {
+        db.update_download_progress_and_chunks(
+            download.id.clone(),
+            final_downloaded,
+            final_total,
+            final_snapshots,
+        )
+        .await?;
+        return Err(err);
+    }
+
+    let resolved_total = final_total.or(Some(final_downloaded));
+    if target_path != final_path {
+        promote_file_atomically(&target_path, &final_path).await?;
+        let _ = tokio::fs::remove_dir(&work_dir).await;
+    }
+    db.update_download_progress_and_chunks(
+        download.id.clone(),
+        final_downloaded,
+        resolved_total,
+        final_snapshots,
+    )
+    .await?;
+    db.update_download_status(
+        download.id.clone(),
+        DownloadStatus::Completed,
+        Some(final_downloaded),
+        Some(resolved_total),
+        Some(None),
+    )
+    .await?;
+
+    debug!(
+        "completed download {} ({} bytes)",
+        download.id, final_downloaded
+    );
+
+    let _ = tx.send(ProgressEvent {
+        download_id: download.id.clone(),
+        downloaded_bytes: final_downloaded,
+        total_bytes: resolved_total,
+        speed_bps: 0,
+        eta_secs: Some(0),
+        status: DownloadStatus::Completed,
+        error: None,
+    });
+
+    Ok(true)
+}
+
+async fn maybe_trigger_extraction(
+    completed_dl: Download,
+    save_dir: PathBuf,
+    db: Database,
+    tx: broadcast::Sender<ProgressEvent>,
+    extracting_groups: Arc<Mutex<HashSet<String>>>,
+) -> bool {
+    if !completed_dl.auto_extract {
+        return false;
+    }
+    let Some(part_info) = extractor::classify_archive(&completed_dl.filename) else {
+        return false;
+    };
+
+    let package_downloads = match db
+        .list_downloads_in_package(completed_dl.package_id.clone())
+        .await
+    {
+        Ok(list) => list,
+        Err(err) => {
+            warn!("failed listing package downloads for extraction: {err}");
+            return false;
+        }
+    };
+
+    let group_downloads: Vec<Download> = package_downloads
+        .into_iter()
+        .filter(|d| {
+            extractor::classify_archive(&d.filename)
+                .map(|p| p.group_key == part_info.group_key)
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if group_downloads.is_empty() {
+        return false;
+    }
+
+    // Wait until all volumes of the archive in this package have completed.
+    if !group_downloads
+        .iter()
+        .all(|d| d.status == DownloadStatus::Completed)
+    {
+        return false;
+    }
+
+    // Only extract starting from the first/primary volume (.part1.rar, .001, .rar, .zip, .7z).
+    let Some(primary) = group_downloads.iter().find(|d| {
+        extractor::classify_archive(&d.filename)
+            .map(|p| p.is_first_volume)
+            .unwrap_or(false)
+    }) else {
+        return false;
+    };
+    if !primary.auto_extract {
+        return false;
+    }
+    let primary = primary.clone();
+
+    let lock_key = format!("{}:{}", completed_dl.package_id, part_info.group_key);
+    {
+        let mut guard = extracting_groups.lock().await;
+        if !guard.insert(lock_key.clone()) {
+            return false;
+        }
+    }
+
+    let primary_path = save_dir.join(&primary.filename);
+    let total_bytes = primary.total_bytes.unwrap_or(primary.downloaded_bytes);
+
+    let _ = db
+        .update_download_status(
+            primary.id.clone(),
+            DownloadStatus::Extracting,
+            Some(total_bytes),
+            Some(primary.total_bytes),
+            Some(None),
+        )
+        .await;
+    let _ = tx.send(ProgressEvent {
+        download_id: primary.id.clone(),
+        downloaded_bytes: total_bytes,
+        total_bytes: primary.total_bytes,
+        speed_bps: 0,
+        eta_secs: Some(0),
+        status: DownloadStatus::Extracting,
+        error: None,
+    });
+
+    let mut explicit_passwords = db
+        .list_package_passwords(primary.package_id.clone())
+        .await
+        .unwrap_or_default();
+    let saved_passwords: Vec<String> = db
+        .list_passwords()
+        .await
+        .map(|list| list.into_iter().map(|p| p.password).collect())
+        .unwrap_or_default();
+    for pw in saved_passwords {
+        if !explicit_passwords.iter().any(|p| p == &pw) {
+            explicit_passwords.push(pw);
+        }
+    }
+
+    let mut sorted_group: Vec<(&Download, u32)> = group_downloads
+        .iter()
+        .filter_map(|d| extractor::classify_archive(&d.filename).map(|p| (d, p.part_number)))
+        .collect();
+    sorted_group.sort_by_key(|(_, part_num)| *part_num);
+    let ordered_parts: Vec<PathBuf> = sorted_group
+        .into_iter()
+        .map(|(d, _)| save_dir.join(&d.filename))
+        .collect();
+
+    let delete_after_extract = db
+        .get_stored_settings()
+        .await
+        .map(|s| s.delete_after_extract)
+        .unwrap_or(false);
+
+    let extract_res = extractor::extract_archive_with_parts(
+        &primary_path,
+        &ordered_parts,
+        &save_dir,
+        part_info.kind,
+        &explicit_passwords,
+    )
+    .await;
+
+    let mut extracted_ok = false;
+    match extract_res {
+        Ok(matched_password) => {
+            if let Some(pw) = matched_password {
+                let _ = db.mark_password_used(pw, unix_timestamp_secs()).await;
+            }
+            if delete_after_extract {
+                for part in &group_downloads {
+                    let part_path = save_dir.join(&part.filename);
+                    if let Err(err) = tokio::fs::remove_file(&part_path).await {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            warn!(
+                                "failed removing extracted archive part {}: {err}",
+                                part_path.display()
+                            );
+                        }
+                    }
+                }
+            }
+            let _ = db
+                .update_download_status(
+                    primary.id.clone(),
+                    DownloadStatus::Extracted,
+                    Some(total_bytes),
+                    Some(primary.total_bytes),
+                    Some(None),
+                )
+                .await;
+            let _ = tx.send(ProgressEvent {
+                download_id: primary.id,
+                downloaded_bytes: total_bytes,
+                total_bytes: primary.total_bytes,
+                speed_bps: 0,
+                eta_secs: Some(0),
+                status: DownloadStatus::Extracted,
+                error: None,
+            });
+            extracted_ok = true;
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            warn!("extraction failed for {}: {msg}", primary_path.display());
+            let _ = db
+                .update_download_status(
+                    primary.id.clone(),
+                    DownloadStatus::ExtractFailed,
+                    Some(total_bytes),
+                    Some(primary.total_bytes),
+                    Some(Some(msg.clone())),
+                )
+                .await;
+            let _ = tx.send(ProgressEvent {
+                download_id: primary.id,
+                downloaded_bytes: total_bytes,
+                total_bytes: primary.total_bytes,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::ExtractFailed,
+                error: Some(msg),
+            });
+        }
+    }
+
+    let mut guard = extracting_groups.lock().await;
+    guard.remove(&lock_key);
+    extracted_ok
+}
+
+async fn maybe_fire_package_hooks(
+    package_id: &str,
+    db: &Database,
+    client: &reqwest::Client,
+    shell_timeout: Duration,
+    hook_coordinator: &Arc<HookCoordinator>,
+    extracted_just_succeeded: bool,
+) {
+    let (fire_pkg_complete, fire_extract_complete, pkg_snapshot) = {
+        let _guard = hook_coordinator.lock.lock().await;
+        let Ok(Some(pkg)) = db.get_package_with_downloads(package_id.to_string()).await else {
+            return;
+        };
+
+        let active_dls: Vec<&Download> = pkg.downloads.iter().filter(|d| !d.disabled).collect();
+        if active_dls.is_empty() {
+            return;
+        }
+
+        let all_done = active_dls.iter().all(|d| {
+            matches!(
+                d.status,
+                DownloadStatus::Completed | DownloadStatus::Extracted
+            )
+        });
+        if !all_done {
+            return;
+        }
+
+        let mut fired_set = hook_coordinator.fired.lock().await;
+        let fire_pkg = fired_set.insert((package_id.to_string(), "on_package_complete"));
+
+        let extract_primaries: Vec<&&Download> = active_dls
+            .iter()
+            .filter(|d| {
+                d.auto_extract
+                    && extractor::classify_archive(&d.filename)
+                        .map(|p| p.is_first_volume)
+                        .unwrap_or(false)
+            })
+            .collect();
+
+        let all_extracts_done = !extract_primaries.is_empty()
+            && extract_primaries
+                .iter()
+                .all(|d| d.status == DownloadStatus::Extracted);
+
+        let fire_ext = (extracted_just_succeeded || all_extracts_done)
+            && all_extracts_done
+            && fired_set.insert((package_id.to_string(), "on_extract_complete"));
+
+        (fire_pkg, fire_ext, pkg)
+    };
+
+    if !fire_pkg_complete && !fire_extract_complete {
+        return;
+    }
+
+    let loaded_hooks = match db.list_hooks().await {
+        Ok(h) => h,
+        Err(err) => {
+            warn!(
+                "failed loading post-processing hooks for package {}: {err}",
+                pkg_snapshot.package.id
+            );
+            return;
+        }
+    };
+
+    if loaded_hooks.is_empty() {
+        return;
+    }
+
+    let files: Vec<String> = pkg_snapshot
+        .downloads
+        .iter()
+        .filter(|d| !d.disabled)
+        .map(|d| d.filename.clone())
+        .collect();
+
+    if fire_pkg_complete {
+        let payload = HookPayload {
+            event: HookEvent::OnPackageComplete,
+            package_id: pkg_snapshot.package.id.clone(),
+            package_name: pkg_snapshot.package.name.clone(),
+            save_dir: pkg_snapshot.package.save_dir.clone(),
+            files: files.clone(),
+        };
+        let c = client.clone();
+        let h = loaded_hooks.clone();
+        tokio::spawn(async move {
+            hooks::fire_matching_hooks(&c, &h, &payload, shell_timeout).await;
+        });
+    }
+
+    if fire_extract_complete {
+        let payload = HookPayload {
+            event: HookEvent::OnExtractComplete,
+            package_id: pkg_snapshot.package.id.clone(),
+            package_name: pkg_snapshot.package.name.clone(),
+            save_dir: pkg_snapshot.package.save_dir.clone(),
+            files,
+        };
+        let c = client.clone();
+        let h = loaded_hooks;
+        tokio::spawn(async move {
+            hooks::fire_matching_hooks(&c, &h, &payload, shell_timeout).await;
+        });
+    }
+}
+
+async fn prepare_chunks(
+    download: &Download,
+    target_path: &Path,
+    configured_chunks: usize,
+    db: &Database,
+) -> CoreResult<(Vec<ChunkRecord>, u64)> {
+    let existing = db.get_chunks(download.id.clone()).await?;
+    let file_exists = tokio::fs::try_exists(target_path).await.unwrap_or(false);
+
+    if !existing.is_empty() && file_exists {
+        let can_resume =
+            download.supports_range || existing.iter().all(|c| c.current_byte == c.start_byte);
+
+        if can_resume {
+            if let Some(total) = download.total_bytes {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .read(true)
+                    .open(target_path)
+                    .await?;
+                let meta = file.metadata().await?;
+                if meta.len() < total {
+                    file.set_len(total).await?;
+                }
+            }
+            let downloaded = existing
+                .iter()
+                .map(|c| c.current_byte.saturating_sub(c.start_byte))
+                .sum();
+            return Ok((existing, downloaded));
+        }
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(target_path)
+        .await?;
+
+    if let Some(total) = download.total_bytes {
+        file.set_len(total).await?;
+        file.sync_all().await?;
+    }
+
+    let chunks = build_initial_chunks(download, configured_chunks);
+    db.replace_chunks(download.id.clone(), chunks.clone())
+        .await?;
+    Ok((chunks, 0))
+}
+
+fn build_initial_chunks(download: &Download, configured_chunks: usize) -> Vec<ChunkRecord> {
+    let desired = configured_chunks.max(1);
+
+    if let Some(total) = download.total_bytes {
+        if total == 0 {
+            return Vec::new();
+        }
+
+        let count = if download.supports_range && total >= MIN_CHUNKED_SIZE && desired > 1 {
+            desired.min(total as usize)
+        } else {
+            1
+        };
+
+        let base = total / count as u64;
+        let rem = total % count as u64;
+        let mut offset = 0u64;
+        let mut chunks = Vec::with_capacity(count);
+
+        for i in 0..count {
+            let size = base + if (i as u64) < rem { 1 } else { 0 };
+            let start = offset;
+            let end = offset + size - 1;
+            offset += size;
+            chunks.push(ChunkRecord {
+                id: Uuid::new_v4().to_string(),
+                download_id: download.id.clone(),
+                chunk_index: i as u32,
+                start_byte: start,
+                end_byte: Some(end),
+                current_byte: start,
+                done: false,
+            });
+        }
+        return chunks;
+    }
+
+    vec![ChunkRecord {
+        id: Uuid::new_v4().to_string(),
+        download_id: download.id.clone(),
+        chunk_index: 0,
+        start_byte: 0,
+        end_byte: None,
+        current_byte: 0,
+        done: false,
+    }]
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_chunk(
+    http_client: HttpClient,
+    url: String,
+    custom_headers: Option<HashMap<String, String>>,
+    target_path: PathBuf,
+    record: ChunkRecord,
+    num_chunks: usize,
+    supports_range: bool,
+    current_byte: Arc<AtomicU64>,
+    done: Arc<AtomicBool>,
+    discovered_total: Arc<AtomicI64>,
+    token: CancellationToken,
+) -> CoreResult<()> {
+    let mut pos = current_byte.load(Ordering::Acquire);
+    if let Some(end) = record.end_byte {
+        if pos > end {
+            done.store(true, Ordering::Release);
+            return Ok(());
+        }
+    }
+
+    let parsed_url = Url::parse(&url)?;
+    if num_chunks > 1
+        && record.chunk_index > 0
+        && discovered_total.load(Ordering::Acquire) >= CHUNK_STAGGER_MIN_BYTES
+    {
+        let stagger_ms = (record.chunk_index as u64 * CHUNK_STAGGER_STEP_MS).min(2_000);
+        tokio::select! {
+            _ = token.cancelled() => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
+        }
+    }
+
+    let mut attempt = 0u32;
+    let resp = loop {
+        let mut req = http_client
+            .get(parsed_url.clone())
+            .custom_headers(custom_headers.as_ref(), true);
+        if supports_range {
+            if let Some(end) = record.end_byte {
+                req = req.header("Range", format!("bytes={pos}-{end}"));
+            } else if pos > 0 {
+                req = req.header("Range", format!("bytes={pos}-"));
+            }
+        }
+
+        let resp = tokio::select! {
+            _ = token.cancelled() => return Ok(()),
+            res = req.send() => res?,
+        };
+
+        let status = resp.status();
+        if (status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE)
+            && attempt < MAX_RATE_LIMIT_RETRIES
+        {
+            let delay = rate_limit_backoff_delay(resp.headers(), attempt, record.chunk_index);
+            debug!(
+                "chunk {} received HTTP {status}, backing off {:?} (retry {}/{})",
+                record.chunk_index,
+                delay,
+                attempt + 1,
+                MAX_RATE_LIMIT_RETRIES
+            );
+            drop(resp);
+            attempt += 1;
+            tokio::select! {
+                _ = token.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(CoreError::Protocol(format!(
+                "HTTP {status} for chunk {}",
+                record.chunk_index
+            )));
+        }
+
+        break resp;
+    };
+
+    let range_sent = supports_range && (record.end_byte.is_some() || pos > 0);
+    let status = resp.status();
+
+    let mut file = OpenOptions::new().write(true).open(&target_path).await?;
+
+    if range_sent && status == StatusCode::OK {
+        if num_chunks > 1 {
+            return Err(CoreError::RangeIgnored);
+        }
+        // Single-chunk fallback if server returned 200 OK instead of 206 Partial Content.
+        pos = 0;
+        current_byte.store(0, Ordering::Release);
+    }
+
+    if status == StatusCode::OK && discovered_total.load(Ordering::Acquire) < 0 {
+        if let Some(len) = resp.content_length() {
+            discovered_total.store(len as i64, Ordering::Release);
+            file.set_len(len).await?;
+        }
+    }
+
+    file.seek(SeekFrom::Start(pos)).await?;
+
+    let mut stream = resp.bytes_stream();
+    let mut reached_eof = false;
+
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => {
+                break;
+            }
+            item = stream.next() => {
+                match item {
+                    Some(Ok(bytes)) => {
+                        let slice: &[u8] = if let Some(end) = record.end_byte {
+                            let remaining = (end + 1).saturating_sub(pos);
+                            if remaining == 0 {
+                                reached_eof = true;
+                                break;
+                            }
+                            let take = bytes.len().min(remaining as usize);
+                            &bytes[..take]
+                        } else {
+                            &bytes
+                        };
+
+                        if !slice.is_empty() {
+                            file.write_all(slice).await?;
+                            pos += slice.len() as u64;
+                            current_byte.store(pos, Ordering::Release);
+                        }
+
+                        if let Some(end) = record.end_byte {
+                            if pos > end {
+                                reached_eof = true;
+                                break;
+                            }
+                        }
+                    }
+                    Some(Err(err)) => {
+                        let _ = file.flush().await;
+                        let _ = file.sync_data().await;
+                        return Err(err);
+                    }
+                    None => {
+                        reached_eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    file.flush().await?;
+    file.sync_data().await?;
+
+    let is_complete = match record.end_byte {
+        Some(end) => pos > end,
+        None => reached_eof && !token.is_cancelled(),
+    };
+
+    if is_complete {
+        done.store(true, Ordering::Release);
+    } else if !token.is_cancelled() {
+        if let Some(end) = record.end_byte {
+            if pos <= end {
+                return Err(CoreError::Protocol(format!(
+                    "chunk {} ended prematurely at byte {} of {}",
+                    record.chunk_index, pos, end
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn rate_limit_backoff_delay(
+    headers: &reqwest::header::HeaderMap,
+    attempt: u32,
+    chunk_index: u32,
+) -> Duration {
+    if let Some(secs) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if secs == 0 {
+            return Duration::from_millis(50);
+        }
+        return Duration::from_secs(secs.min(30));
+    }
+
+    let exp_ms = (500u64 << attempt.min(4)).min(8_000);
+    let jitter_ms = (u64::from(chunk_index) % 8) * 150;
+    Duration::from_millis(exp_ms + jitter_ms)
+}
+
+fn compute_downloaded_bytes(chunks: &[LiveChunkState]) -> u64 {
+    chunks
+        .iter()
+        .map(|c| {
+            let cur = c.current_byte.load(Ordering::Acquire);
+            cur.saturating_sub(c.record.start_byte)
+        })
+        .sum()
+}
+
+fn read_discovered_total(total_atomic: &AtomicI64) -> Option<u64> {
+    let val = total_atomic.load(Ordering::Acquire);
+    if val < 0 {
+        None
+    } else {
+        Some(val as u64)
+    }
+}
+
+fn compute_speed(samples: &VecDeque<(Instant, u64)>) -> u64 {
+    if samples.len() < 2 {
+        return 0;
+    }
+    let (oldest_t, oldest_b) = samples.front().expect("len >= 2");
+    let (newest_t, newest_b) = samples.back().expect("len >= 2");
+    let elapsed = newest_t.duration_since(*oldest_t).as_secs_f64();
+    if elapsed <= 0.001 {
+        return 0;
+    }
+    let delta = newest_b.saturating_sub(*oldest_b) as f64;
+    (delta / elapsed).round() as u64
+}
+
+fn compute_eta(downloaded: u64, total: Option<u64>, speed_bps: u64) -> Option<u64> {
+    let total = total?;
+    if downloaded >= total {
+        return Some(0);
+    }
+    if speed_bps == 0 {
+        return None;
+    }
+    Some((total - downloaded).div_ceil(speed_bps))
+}
+
+fn unix_timestamp_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+async fn promote_file_atomically(src: &Path, dst: &Path) -> CoreResult<()> {
+    if src == dst {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if tokio::fs::try_exists(dst).await.unwrap_or(false) {
+        let _ = tokio::fs::remove_file(dst).await;
+    }
+    match tokio::fs::rename(src, dst).await {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            debug!(
+                "cross-volume rename fallback for {} -> {}: {}",
+                src.display(),
+                dst.display(),
+                rename_err
+            );
+            let tmp_name = format!(
+                ".winchr_tmp_{}_{}",
+                Uuid::new_v4(),
+                dst.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+            );
+            let tmp_dst = dst
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(tmp_name);
+            tokio::fs::copy(src, &tmp_dst).await?;
+            let f = OpenOptions::new().read(true).open(&tmp_dst).await?;
+            let _ = f.sync_all().await;
+            drop(f);
+            tokio::fs::rename(&tmp_dst, dst).await?;
+            let _ = tokio::fs::remove_file(src).await;
+            Ok(())
+        }
+    }
+}
+
+fn build_debrid_providers(
+    client: &reqwest::Client,
+    settings: &StoredSettings,
+) -> Vec<Arc<dyn DebridProvider>> {
+    let mut providers: Vec<Arc<dyn DebridProvider>> = Vec::new();
+    for provider_id in parse_debrid_priority(&settings.debrid_priority) {
+        match provider_id {
+            "real_debrid" => {
+                if let Some(ref rd_key) = settings.real_debrid_key {
+                    if !rd_key.trim().is_empty() {
+                        providers.push(Arc::new(RealDebridProvider::new(
+                            client.clone(),
+                            rd_key.trim(),
+                        )));
+                    }
+                }
+            }
+            "torbox" => {
+                if let Some(ref tb_key) = settings.torbox_key {
+                    if !tb_key.trim().is_empty() {
+                        providers
+                            .push(Arc::new(TorBoxProvider::new(client.clone(), tb_key.trim())));
+                    }
+                }
+            }
+            "alldebrid" => {
+                if let Some(ref ad_key) = settings.alldebrid_key {
+                    if !ad_key.trim().is_empty() {
+                        providers.push(Arc::new(AllDebridProvider::new(
+                            client.clone(),
+                            ad_key.trim(),
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    providers
+}
+
+fn mask_secret_hint(secret: &str) -> String {
+    let tail: Vec<char> = secret.chars().rev().take(4).collect();
+    if tail.len() < 4 {
+        "****".to_string()
+    } else {
+        let suffix: String = tail.into_iter().rev().collect();
+        format!("****{suffix}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_config_dir_for_db_paths() {
+        let nested = Path::new("var/lib/winchr/winchr.db");
+        assert_eq!(
+            CoreConfig::config_dir_for_db(nested),
+            Some(PathBuf::from("var/lib/winchr"))
+        );
+        assert_eq!(
+            CoreConfig::config_dir_for_db(Path::new("winchr.db")),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(CoreConfig::config_dir_for_db(Path::new(":memory:")), None);
+    }
+}

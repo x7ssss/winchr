@@ -1,0 +1,25 @@
+[package]
+name = "winchr-tauri"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+browser-tls = ["winchr-core/browser-tls", "winchr-server/browser-tls"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+winchr-core = { path = "../crates/winchr-core" }
+winchr-server = { path = "../crates/winchr-server" }
+tauri = { version = "2", features = ["tray-icon"] }
+arboard = { version = "3", default-features = false }
+reqwest = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+dirs-next = { workspace = true }
+url = { workspace = true }

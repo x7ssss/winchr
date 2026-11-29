@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/winchr-core",
+    "crates/winchr-server",
+    "crates/winchr-cli",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rusqlite = { version = "0.39", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+axum = { version = "0.8", features = ["ws"] }
+rust-embed = "8"
+clap = { version = "4", features = ["derive"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+bytes = "1"
+url = "2"
+dirs-next = "2"
+aes = "0.8"
+cbc = "0.1"
+base64 = "0.22"
+async-trait = "0.1"
+mlua = { version = "0.12", features = ["lua54", "vendored", "async", "serialize", "send"] }
+scraper = "0.29"
+regex = "1"
+wreq = { version = "0.16", default-features = false, features = ["webpki-roots", "tokio-rt", "stream", "gzip", "deflate", "brotli", "zstd"] }
+wreq-util = "0.2"

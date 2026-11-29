@@ -1,0 +1,37 @@
+[package]
+name = "winchr-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+browser-tls = ["dep:wreq", "dep:wreq-util"]
+
+[dependencies]
+tokio = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+url = { workspace = true }
+dirs-next = { workspace = true }
+async-trait = { workspace = true }
+mlua = { workspace = true }
+scraper = { workspace = true }
+regex = { workspace = true }
+aes = { workspace = true }
+cbc = { workspace = true }
+base64 = { workspace = true }
+wreq = { workspace = true, optional = true }
+wreq-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+axum = { workspace = true }

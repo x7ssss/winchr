@@ -1,0 +1,3021 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="winchr-token" content="__WINCHR_API_TOKEN__" />
+  <title>winchr</title>
+  <style>
+    :root {
+      --bg: #0e0e10;
+      --panel: #161619;
+      --panel-hover: #1c1c20;
+      --border: #26262b;
+      --text: #e4e4e7;
+      --muted: #8a8a93;
+      --accent: #4e7ab5;
+      --accent-hover: #5c89c7;
+      --ok: #5e9b76;
+      --warn: #b58c4e;
+      --err: #b85c5c;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
+      --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      height: 100vh;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.4;
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    button, input, textarea {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+      outline: none;
+    }
+
+    button:focus-visible, input:focus-visible, textarea:focus-visible {
+      outline: 1px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .mono-num {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Header: CSS Grid 1fr auto 1fr keeps tab switcher dead-center */
+    .header {
+      flex-shrink: 0;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      height: 48px;
+      padding: 0 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand-title {
+      font-weight: 600;
+      font-size: 14px;
+      letter-spacing: 0.02em;
+      color: var(--text);
+    }
+
+    .ws-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .ws-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+
+    .ws-dot.live {
+      background: var(--ok);
+    }
+
+    .ws-dot.offline {
+      background: var(--err);
+    }
+
+    .tabs {
+      display: inline-flex;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .tab-btn {
+      height: 30px;
+      padding: 0 14px;
+      border: none;
+      border-radius: 3px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 500;
+    }
+
+    .tab-btn:hover {
+      color: var(--text);
+    }
+
+    .tab-btn.active {
+      background: var(--panel);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .tab-count {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .header-right {
+      display: flex;
+      justify-content: flex-end;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .btn-header {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .btn-header:hover {
+      background: var(--panel-hover);
+      border-color: #36363d;
+    }
+
+    /* Settings Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(0, 0, 0, 0.72);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .modal {
+      width: 100%;
+      max-width: 560px;
+      max-height: calc(100vh - 40px);
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    .modal-header {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+
+    .modal-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .modal-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .modal-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .modal-section:last-child {
+      padding-bottom: 0;
+      border-bottom: none;
+    }
+
+    .section-title {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .field-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .field-hint {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .field-hint.configured {
+      color: var(--ok);
+    }
+
+    .input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .text-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      width: 100%;
+      height: 36px;
+      padding: 0 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      user-select: text;
+    }
+
+    .text-input:focus {
+      border-color: var(--accent);
+    }
+
+    .cookies-textarea {
+      width: 100%;
+      min-height: 86px;
+      max-height: 150px;
+      resize: vertical;
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      user-select: text;
+    }
+
+    .cookies-textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .modal-status {
+      font-size: 12px;
+      color: var(--muted);
+      min-height: 18px;
+    }
+
+    .modal-status.ok { color: var(--ok); }
+    .modal-status.err { color: var(--err); }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .checkbox-row input[type="checkbox"] {
+      width: 15px;
+      height: 15px;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .sub-list {
+      display: flex;
+      flex-direction: column;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--bg);
+      max-height: 130px;
+      overflow-y: auto;
+    }
+
+    .sub-list-empty {
+      padding: 8px 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .sub-list-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+    }
+
+    .sub-list-row:last-child {
+      border-bottom: none;
+    }
+
+    .sub-list-main {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text);
+    }
+
+    .sub-list-meta {
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .btn-compact {
+      height: 26px;
+      padding: 0 8px;
+      font-size: 11px;
+    }
+
+    .modal-footer {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 10px 14px;
+      border-top: 1px solid var(--border);
+      background: var(--panel);
+    }
+
+    /* Toolbar */
+    .toolbar {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .url-input {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 36px;
+      padding: 0 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      user-select: text;
+    }
+
+    .url-input::placeholder {
+      color: var(--muted);
+    }
+
+    .url-input:focus {
+      border-color: var(--accent);
+    }
+
+    .btn {
+      height: 36px;
+      flex-shrink: 0;
+      padding: 0 12px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--panel-hover);
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .btn-icon {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: 3px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .btn-icon:hover:not(:disabled) {
+      background: var(--panel-hover);
+      border-color: #36363d;
+    }
+
+    .btn-icon.danger:hover:not(:disabled) {
+      color: var(--err);
+      border-color: var(--err);
+    }
+
+    .btn-row-start {
+      height: 28px;
+      padding: 0 9px;
+      border-radius: 3px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+    }
+
+    .btn-row-start:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: #ffffff;
+      background: var(--accent);
+    }
+
+    .btn-row-start:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+
+    .error-banner {
+      flex-shrink: 0;
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 14px;
+      background: #1b1416;
+      border-bottom: 1px solid #3c2326;
+      color: #e4a3a3;
+      font-size: 12px;
+    }
+
+    .error-banner.visible {
+      display: flex;
+    }
+
+    /* Main scrollable area */
+    .main {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: auto;
+      background: var(--bg);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+
+    thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      text-align: left;
+      padding: 7px 12px;
+      white-space: nowrap;
+    }
+
+    tbody tr.pkg-row td {
+      background: #121215;
+      border-bottom: 1px solid var(--border);
+      padding: 6px 12px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .pkg-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .pkg-name {
+      color: var(--text);
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .pkg-dir {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    tbody tr.item-row td {
+      border-bottom: 1px solid var(--border);
+      padding: 7px 12px;
+      vertical-align: middle;
+    }
+
+    tbody tr.item-row:hover td {
+      background: var(--panel-hover);
+    }
+
+    .cell-name {
+      overflow: hidden;
+    }
+
+    .filename {
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-weight: 500;
+    }
+
+    .subline {
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .subline.err-text {
+      color: var(--err);
+    }
+
+    .status-label {
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .status-online, .status-completed, .status-extracted { color: var(--ok); }
+    .status-downloading, .status-extracting { color: var(--accent); }
+    .status-queued { color: var(--muted); }
+    .status-paused { color: var(--warn); }
+    .status-offline, .status-failed, .status-extract_failed, .status-debrid_failed { color: var(--err); }
+
+    .progress-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .progress-track {
+      flex: 1 1 auto;
+      height: 6px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+    }
+
+    .progress-fill.completed,
+    .progress-fill.extracted {
+      background: var(--ok);
+    }
+
+    .progress-fill.extracting {
+      background: var(--accent);
+    }
+
+    .progress-fill.paused {
+      background: var(--warn);
+    }
+
+    .progress-fill.failed,
+    .progress-fill.extract_failed {
+      background: var(--err);
+    }
+
+    .progress-pct {
+      width: 48px;
+      text-align: right;
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .actions-cell {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+
+    .text-right {
+      text-align: right;
+    }
+
+    .empty-state {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+      min-height: 220px;
+      color: var(--muted);
+      gap: 6px;
+      padding: 24px;
+      text-align: center;
+    }
+
+    .empty-title {
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    /* Bottom status bar */
+    .statusbar {
+      flex-shrink: 0;
+      height: 28px;
+      padding: 0 14px;
+      background: var(--panel);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .status-group {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .status-val {
+      color: var(--text);
+    }
+
+    .toggle-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 36px;
+      padding: 0 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .toggle-chip:hover {
+      border-color: var(--border-strong);
+      color: var(--text);
+    }
+
+    .toggle-chip:has(input:checked) {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+
+    .toggle-chip input[type="checkbox"] {
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      accent-color: var(--accent);
+      outline: none;
+      cursor: pointer;
+    }
+
+    .format-select {
+      height: 28px;
+      max-width: 210px;
+      padding: 0 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      outline: none;
+      cursor: pointer;
+    }
+
+    .format-select:hover:not(:disabled) {
+      border-color: var(--border-strong);
+    }
+
+    .format-select:focus-visible {
+      outline: 1px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .format-select:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .tool-status-found {
+      color: var(--ok);
+    }
+
+    .tool-status-missing {
+      color: var(--muted);
+    }
+
+    .status-disabled {
+      color: var(--muted);
+    }
+
+    .modal-tabs {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 6px 14px 0;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .modal-tab-btn {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 4px 4px 0 0;
+      border: 1px solid transparent;
+      border-bottom: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .modal-tab-btn:hover {
+      color: var(--text);
+    }
+
+    .modal-tab-btn.active {
+      background: var(--panel);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .select-input {
+      width: 100%;
+      height: 36px;
+      padding: 0 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      outline: none;
+      cursor: pointer;
+    }
+
+    .select-input:focus-visible {
+      outline: 1px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    .select-input option:disabled {
+      color: var(--muted);
+    }
+
+    .rule-preview {
+      padding: 8px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.5;
+      color: var(--text);
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .sub-list.tall {
+      max-height: 190px;
+    }
+
+    .modal-footer {
+      justify-content: space-between;
+    }
+
+    .modal-footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-title">winchr</span>
+        <span class="ws-pill" id="ws-pill">
+          <span class="ws-dot" id="ws-dot"></span>
+          <span id="ws-label">Connecting</span>
+        </span>
+      </div>
+
+      <nav class="tabs" aria-label="Primary Views">
+        <button type="button" class="tab-btn active" id="tab-grabber" data-tab="grabber">
+          <span>LinkGrabber</span>
+          <span class="tab-count mono-num" id="count-grabber">0</span>
+        </button>
+        <button type="button" class="tab-btn" id="tab-downloads" data-tab="downloads">
+          <span>Downloads</span>
+          <span class="tab-count mono-num" id="count-downloads">0</span>
+        </button>
+      </nav>
+
+      <div class="header-right">
+        <button type="button" class="btn-header" id="settings-open-btn" title="Settings">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
+            <circle cx="5.5" cy="4.5" r="1.25" fill="var(--bg)" />
+            <circle cx="10.5" cy="8" r="1.25" fill="var(--bg)" />
+            <circle cx="6.5" cy="11.5" r="1.25" fill="var(--bg)" />
+          </svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="toolbar" id="grabber-toolbar">
+      <input
+        type="text"
+        id="url-input"
+        class="url-input"
+        placeholder="Paste URL(s) to probe (space or newline separated)..."
+        autocomplete="off"
+        spellcheck="false"
+      />
+      <label class="toggle-chip" for="media-mode-toggle" title="Force yt-dlp media probing">
+        <input type="checkbox" id="media-mode-toggle" />
+        <span>Media / yt-dlp</span>
+      </label>
+      <input type="file" id="container-file-input" accept=".dlc,.metalink,.meta4" class="hidden" />
+      <button type="button" class="btn" id="import-container-btn" title="Import .dlc or .metalink container">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M3 2.5h6.5L13 6v7.5H3z" />
+          <path d="M9.5 2.5V6H13" />
+          <path d="M8 11.5v-4M6.2 9.2L8 7.4l1.8 1.8" />
+        </svg>
+        <span>Import Container (.dlc)</span>
+      </button>
+      <button type="button" class="btn btn-primary" id="probe-btn">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+          <path d="M8 2.5v11M2.5 8h11" />
+        </svg>
+        <span id="probe-btn-label">Probe URLs</span>
+      </button>
+      <button type="button" class="btn" id="start-all-btn" disabled>
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+          <polygon points="4,2.5 13.5,8 4,13.5" />
+        </svg>
+        <span>Start All</span>
+      </button>
+    </div>
+
+    <div class="error-banner" id="error-banner">
+      <span id="error-banner-text"></span>
+      <button type="button" class="btn-icon" id="error-dismiss-btn" title="Dismiss">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+          <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
+        </svg>
+      </button>
+    </div>
+
+    <main class="main" id="main-scroll">
+      <!-- LinkGrabber View -->
+      <section id="view-grabber">
+        <table id="grabber-table" class="hidden">
+          <thead>
+            <tr>
+              <th style="width: 48%;">Filename</th>
+              <th style="width: 14%;" class="text-right">Size</th>
+              <th style="width: 16%;">Status</th>
+              <th style="width: 22%;" class="text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="grabber-tbody"></tbody>
+        </table>
+        <div class="empty-state" id="grabber-empty">
+          <div class="empty-title">No grabbed links</div>
+          <div>Paste one or more HTTP/HTTPS URLs above and click Probe URLs.</div>
+        </div>
+      </section>
+
+      <!-- Downloads View -->
+      <section id="view-downloads" class="hidden">
+        <table id="downloads-table" class="hidden">
+          <thead>
+            <tr>
+              <th style="width: 30%;">Filename</th>
+              <th style="width: 16%;" class="text-right">Size</th>
+              <th style="width: 19%;">Progress</th>
+              <th style="width: 11%;" class="text-right">Speed</th>
+              <th style="width: 8%;" class="text-right">ETA</th>
+              <th style="width: 8%;">Status</th>
+              <th style="width: 8%;" class="text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="downloads-tbody"></tbody>
+        </table>
+        <div class="empty-state" id="downloads-empty">
+          <div class="empty-title">No active or queued downloads</div>
+          <div>Probe links in LinkGrabber and click Start Download to begin.</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="statusbar">
+      <div class="status-group">
+        <span>Active: <strong class="status-val mono-num" id="stat-active">0</strong></span>
+        <span>Speed: <strong class="status-val mono-num" id="stat-speed">0 B/s</strong></span>
+        <span>Grabbed: <strong class="status-val mono-num" id="stat-grabbed">0</strong></span>
+      </div>
+      <div class="status-group">
+        <span id="stat-total-items" class="mono-num">0 total items</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <span class="modal-title" id="settings-modal-title">Settings</span>
+        <button type="button" class="btn-icon" id="settings-close-btn" title="Close">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+            <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-tabs" role="tablist" aria-label="Settings Sections">
+        <button type="button" class="modal-tab-btn active" id="modal-tab-general" data-mtab="general">General</button>
+        <button type="button" class="modal-tab-btn" id="modal-tab-rules" data-mtab="rules">Packagizer Rules</button>
+        <button type="button" class="modal-tab-btn" id="modal-tab-hooks" data-mtab="hooks">Post-Hooks</button>
+      </div>
+
+      <div class="modal-body" id="modal-panel-general">
+        <div class="modal-section">
+          <div class="section-title">General</div>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-download-dir">Download Directory</label>
+            </div>
+            <input type="text" id="set-download-dir" class="text-input" spellcheck="false" autocomplete="off" />
+          </div>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-incomplete-dir">Incomplete Directory (optional)</label>
+            </div>
+            <input type="text" id="set-incomplete-dir" class="text-input" placeholder="Download directly into target directory" spellcheck="false" autocomplete="off" />
+          </div>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-default-chunks">Default Chunks per Download</label>
+            </div>
+            <input type="number" id="set-default-chunks" class="text-input mono-num" min="1" max="16" />
+          </div>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-tls-profile">TLS Fingerprint Impersonation</label>
+              <span class="field-hint" id="set-tls-status">Not compiled in this build</span>
+            </div>
+            <select id="set-tls-profile" class="select-input">
+              <option value="standard">Standard (rustls)</option>
+              <option value="chrome">Chrome</option>
+              <option value="firefox">Firefox</option>
+              <option value="safari">Safari</option>
+            </select>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="set-clipboard-watch" />
+            <span>Enable desktop clipboard LinkGrabber watcher</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="set-cnl-enable" />
+            <span>Enable Click'n'Load listener (127.0.0.1:9666)</span>
+          </label>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-ytdlp-path">yt-dlp Binary Path (optional)</label>
+            </div>
+            <input type="text" id="set-ytdlp-path" class="text-input" placeholder="Auto-detect yt-dlp from PATH" spellcheck="false" autocomplete="off" />
+          </div>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-ffmpeg-path">ffmpeg Binary Path (optional)</label>
+            </div>
+            <input type="text" id="set-ffmpeg-path" class="text-input" placeholder="Auto-detect ffmpeg from PATH" spellcheck="false" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">Debrid Providers</div>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-rd-key">Real-Debrid API Key</label>
+              <span class="field-hint mono-num" id="set-rd-status">Not configured</span>
+            </div>
+            <div class="input-row">
+              <input type="password" id="set-rd-key" class="text-input" placeholder="Enter API key to set or replace..." autocomplete="off" />
+              <button type="button" class="btn" id="set-rd-clear-btn">Clear</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-tb-key">TorBox API Key</label>
+              <span class="field-hint mono-num" id="set-tb-status">Not configured</span>
+            </div>
+            <div class="input-row">
+              <input type="password" id="set-tb-key" class="text-input" placeholder="Enter API key to set or replace..." autocomplete="off" />
+              <button type="button" class="btn" id="set-tb-clear-btn">Clear</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-ad-key">AllDebrid API Key</label>
+              <span class="field-hint mono-num" id="set-ad-status">Not configured</span>
+            </div>
+            <div class="input-row">
+              <input type="password" id="set-ad-key" class="text-input" placeholder="Enter API key to set or replace..." autocomplete="off" />
+              <button type="button" class="btn" id="set-ad-clear-btn">Clear</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-debrid-priority">Failover Priority Order</label>
+              <span class="field-hint mono-num">real_debrid,torbox,alldebrid</span>
+            </div>
+            <input type="text" id="set-debrid-priority" class="text-input mono-num" placeholder="real_debrid,torbox,alldebrid" spellcheck="false" autocomplete="off" />
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="set-debrid-no-free-fallback" />
+            <span>Never fall back to free hoster when Debrid fails</span>
+          </label>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">
+            <span>Netscape cookies.txt</span>
+            <span class="mono-num">Loaded: <strong id="set-cookies-count">0</strong></span>
+          </div>
+          <div class="input-row">
+            <input type="file" id="cookies-file-input" accept=".txt,text/plain" class="hidden" />
+            <button type="button" class="btn" id="cookies-file-btn">Load cookies.txt</button>
+            <button type="button" class="btn btn-primary" id="cookies-import-btn">Import Cookies</button>
+            <button type="button" class="btn" id="cookies-clear-btn">Clear Jar</button>
+          </div>
+          <textarea
+            id="cookies-textarea"
+            class="cookies-textarea"
+            placeholder="Paste Netscape HTTP Cookie File contents here..."
+            spellcheck="false"
+          ></textarea>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">Archive Extraction</div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="set-delete-after-extract" />
+            <span>Delete archives after successful extraction</span>
+          </label>
+          <div class="input-row">
+            <input
+              type="text"
+              id="password-input"
+              class="text-input"
+              placeholder="Add archive password..."
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="btn" id="password-add-btn">Add</button>
+          </div>
+          <div class="sub-list" id="password-list">
+            <div class="sub-list-empty">No saved passwords</div>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">
+            <span>Plugins</span>
+            <button type="button" class="btn btn-compact" id="plugins-reload-btn">Reload</button>
+          </div>
+          <div class="sub-list" id="plugins-list">
+            <div class="sub-list-empty">No plugins loaded</div>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">
+            <span>External Tools</span>
+            <button type="button" class="btn btn-compact" id="tools-refresh-btn">Check</button>
+          </div>
+          <div class="sub-list" id="tools-list">
+            <div class="sub-list-empty">Checking binaries...</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-body hidden" id="modal-panel-rules">
+        <div class="modal-section">
+          <div class="section-title">Live Rule Tester (Dry Run)</div>
+          <div class="input-row">
+            <input type="text" id="rule-test-url" class="text-input" placeholder="Sample URL (e.g. https://cdn.example.org/shows/S01E02.mkv)..." spellcheck="false" autocomplete="off" />
+            <button type="button" class="btn btn-primary" id="rule-test-btn">Test URL</button>
+          </div>
+          <div class="form-grid">
+            <input type="text" id="rule-test-filename" class="text-input" placeholder="Optional sample filename" spellcheck="false" autocomplete="off" />
+            <input type="number" id="rule-test-size" class="text-input mono-num" placeholder="Optional sample size (bytes)" min="0" />
+          </div>
+          <div class="rule-preview hidden" id="rule-test-result"></div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">
+            <span id="rule-form-title">Add Packagizer Rule</span>
+            <div class="modal-footer-actions">
+              <input type="file" id="rules-file-input" accept=".json,application/json" class="hidden" />
+              <button type="button" class="btn btn-compact" id="rules-import-btn">Import JSON</button>
+              <button type="button" class="btn btn-compact" id="rules-export-btn">Export JSON</button>
+            </div>
+          </div>
+          <div class="form-grid">
+            <input type="text" id="rule-name" class="text-input" placeholder="Rule name" spellcheck="false" autocomplete="off" />
+            <input type="number" id="rule-priority" class="text-input mono-num" value="10" placeholder="Rule priority (higher runs first)" />
+          </div>
+          <div class="input-row">
+            <label class="checkbox-row"><input type="checkbox" id="rule-enabled" checked /><span>Enabled</span></label>
+            <label class="checkbox-row"><input type="checkbox" id="rule-stop" /><span>Stop evaluating further rules on match</span></label>
+          </div>
+          <div class="form-grid">
+            <input type="text" id="rule-cond-url" class="text-input mono-num" placeholder="URL regex condition (captures $1, $2...)" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-cond-host" class="text-input mono-num" placeholder="Host regex condition" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-cond-filename" class="text-input mono-num" placeholder="Filename regex condition" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-cond-ext" class="text-input mono-num" placeholder="Extension regex (e.g. mkv|zip)" spellcheck="false" autocomplete="off" />
+            <input type="number" id="rule-cond-min" class="text-input mono-num" placeholder="Min size (bytes)" min="0" />
+            <input type="number" id="rule-cond-max" class="text-input mono-num" placeholder="Max size (bytes)" min="0" />
+          </div>
+          <div class="form-grid">
+            <input type="text" id="rule-act-pkg" class="text-input" placeholder="Override Package Name ($1, <host>, <date>)" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-act-file" class="text-input" placeholder="Override Filename (<filename_no_ext>_$1.<ext>)" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-act-dir" class="text-input" placeholder="Override Save Dir (/downloads/<package_name>)" spellcheck="false" autocomplete="off" />
+            <select id="rule-act-prio" class="select-input">
+              <option value="">Priority: Default</option>
+              <option value="high">Priority: High</option>
+              <option value="normal">Priority: Normal</option>
+              <option value="low">Priority: Low</option>
+            </select>
+            <select id="rule-act-extract" class="select-input">
+              <option value="">Auto-Extract: Default</option>
+              <option value="true">Auto-Extract: Enable</option>
+              <option value="false">Auto-Extract: Disable</option>
+            </select>
+            <label class="checkbox-row"><input type="checkbox" id="rule-act-disable" /><span>Stage disabled in LinkGrabber</span></label>
+          </div>
+          <div class="input-row">
+            <button type="button" class="btn btn-primary" id="rule-save-btn">Add Rule</button>
+            <button type="button" class="btn" id="rule-reset-btn">Clear</button>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">Configured Rules</div>
+          <div class="sub-list tall" id="rules-list">
+            <div class="sub-list-empty">No packagizer rules configured</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-body hidden" id="modal-panel-hooks">
+        <div class="modal-section">
+          <div class="section-title">Add Post-Processing Hook</div>
+          <div class="form-grid">
+            <input type="text" id="hook-name" class="text-input" placeholder="Hook name (e.g. Notify Sonarr)" spellcheck="false" autocomplete="off" />
+            <select id="hook-event" class="select-input">
+              <option value="on_package_complete">Event: on_package_complete</option>
+              <option value="on_extract_complete">Event: on_extract_complete</option>
+            </select>
+            <select id="hook-type" class="select-input">
+              <option value="webhook">Type: webhook (HTTP POST JSON)</option>
+              <option value="shell">Type: shell command (env vars)</option>
+            </select>
+            <label class="checkbox-row"><input type="checkbox" id="hook-enabled" checked /><span>Enabled</span></label>
+          </div>
+          <div class="input-row">
+            <input type="text" id="hook-target" class="text-input mono-num" placeholder="Webhook URL (https://...) or shell command" spellcheck="false" autocomplete="off" />
+            <button type="button" class="btn btn-primary" id="hook-add-btn">Add Hook</button>
+          </div>
+        </div>
+
+        <div class="modal-section">
+          <div class="section-title">Configured Hooks</div>
+          <div class="sub-list tall" id="hooks-list">
+            <div class="sub-list-empty">No post-processing hooks configured</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <div class="modal-status" id="settings-status"></div>
+        <div class="modal-footer-actions">
+          <button type="button" class="btn" id="settings-cancel-btn">Close</button>
+          <button type="button" class="btn btn-primary" id="settings-save-btn">Save Settings</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const GRABBER_STATUSES = new Set(["grabbed", "offline", "debrid_failed"]);
+      const RAW_TOKEN = document.querySelector('meta[name="winchr-token"]')?.getAttribute("content") || "";
+      const UNREPLACED_TOKEN_SENTINEL = "__WINCHR_" + "API_TOKEN__";
+      const API_TOKEN = (RAW_TOKEN && RAW_TOKEN !== UNREPLACED_TOKEN_SENTINEL) ? RAW_TOKEN.trim() : "";
+
+      function apiFetch(url, options = {}) {
+        const headers = new Headers(options.headers || {});
+        if (API_TOKEN) {
+          headers.set("Authorization", "Bearer " + API_TOKEN);
+        }
+        return fetch(url, { ...options, headers });
+      }
+
+      const state = {
+        activeTab: "grabber",
+        activeModalTab: "general",
+        packages: [],
+        rules: [],
+        hooks: [],
+        editingRuleId: null,
+        liveMetrics: new Map(), // download_id -> { speed_bps, eta_secs }
+        selectedFormats: new Map(), // download_id -> format_id
+        wsConnected: false,
+        probing: false,
+        refreshPending: false,
+      };
+
+      const el = {
+        tabGrabber: document.getElementById("tab-grabber"),
+        tabDownloads: document.getElementById("tab-downloads"),
+        countGrabber: document.getElementById("count-grabber"),
+        countDownloads: document.getElementById("count-downloads"),
+        grabberToolbar: document.getElementById("grabber-toolbar"),
+        urlInput: document.getElementById("url-input"),
+        mediaModeToggle: document.getElementById("media-mode-toggle"),
+        containerFileInput: document.getElementById("container-file-input"),
+        importContainerBtn: document.getElementById("import-container-btn"),
+        probeBtn: document.getElementById("probe-btn"),
+        probeBtnLabel: document.getElementById("probe-btn-label"),
+        startAllBtn: document.getElementById("start-all-btn"),
+        errorBanner: document.getElementById("error-banner"),
+        errorBannerText: document.getElementById("error-banner-text"),
+        errorDismissBtn: document.getElementById("error-dismiss-btn"),
+        viewGrabber: document.getElementById("view-grabber"),
+        viewDownloads: document.getElementById("view-downloads"),
+        grabberTable: document.getElementById("grabber-table"),
+        grabberTbody: document.getElementById("grabber-tbody"),
+        grabberEmpty: document.getElementById("grabber-empty"),
+        downloadsTable: document.getElementById("downloads-table"),
+        downloadsTbody: document.getElementById("downloads-tbody"),
+        downloadsEmpty: document.getElementById("downloads-empty"),
+        wsDot: document.getElementById("ws-dot"),
+        wsLabel: document.getElementById("ws-label"),
+        statActive: document.getElementById("stat-active"),
+        statSpeed: document.getElementById("stat-speed"),
+        statGrabbed: document.getElementById("stat-grabbed"),
+        statTotalItems: document.getElementById("stat-total-items"),
+        settingsOpenBtn: document.getElementById("settings-open-btn"),
+        settingsModal: document.getElementById("settings-modal"),
+        settingsCloseBtn: document.getElementById("settings-close-btn"),
+        settingsCancelBtn: document.getElementById("settings-cancel-btn"),
+        settingsSaveBtn: document.getElementById("settings-save-btn"),
+        setDownloadDir: document.getElementById("set-download-dir"),
+        setIncompleteDir: document.getElementById("set-incomplete-dir"),
+        setDefaultChunks: document.getElementById("set-default-chunks"),
+        setTlsProfile: document.getElementById("set-tls-profile"),
+        setTlsStatus: document.getElementById("set-tls-status"),
+        setClipboardWatch: document.getElementById("set-clipboard-watch"),
+        setCnlEnable: document.getElementById("set-cnl-enable"),
+        setYtdlpPath: document.getElementById("set-ytdlp-path"),
+        setFfmpegPath: document.getElementById("set-ffmpeg-path"),
+        setRdKey: document.getElementById("set-rd-key"),
+        setRdStatus: document.getElementById("set-rd-status"),
+        setRdClearBtn: document.getElementById("set-rd-clear-btn"),
+        setTbKey: document.getElementById("set-tb-key"),
+        setTbStatus: document.getElementById("set-tb-status"),
+        setTbClearBtn: document.getElementById("set-tb-clear-btn"),
+        setAdKey: document.getElementById("set-ad-key"),
+        setAdStatus: document.getElementById("set-ad-status"),
+        setAdClearBtn: document.getElementById("set-ad-clear-btn"),
+        setDebridPriority: document.getElementById("set-debrid-priority"),
+        setDebridNoFreeFallback: document.getElementById("set-debrid-no-free-fallback"),
+        setCookiesCount: document.getElementById("set-cookies-count"),
+        cookiesFileInput: document.getElementById("cookies-file-input"),
+        cookiesFileBtn: document.getElementById("cookies-file-btn"),
+        cookiesImportBtn: document.getElementById("cookies-import-btn"),
+        cookiesClearBtn: document.getElementById("cookies-clear-btn"),
+        cookiesTextarea: document.getElementById("cookies-textarea"),
+        setDeleteAfterExtract: document.getElementById("set-delete-after-extract"),
+        passwordInput: document.getElementById("password-input"),
+        passwordAddBtn: document.getElementById("password-add-btn"),
+        passwordList: document.getElementById("password-list"),
+        pluginsReloadBtn: document.getElementById("plugins-reload-btn"),
+        pluginsList: document.getElementById("plugins-list"),
+        toolsRefreshBtn: document.getElementById("tools-refresh-btn"),
+        toolsList: document.getElementById("tools-list"),
+        modalTabGeneral: document.getElementById("modal-tab-general"),
+        modalTabRules: document.getElementById("modal-tab-rules"),
+        modalTabHooks: document.getElementById("modal-tab-hooks"),
+        modalPanelGeneral: document.getElementById("modal-panel-general"),
+        modalPanelRules: document.getElementById("modal-panel-rules"),
+        modalPanelHooks: document.getElementById("modal-panel-hooks"),
+        ruleTestUrl: document.getElementById("rule-test-url"),
+        ruleTestFilename: document.getElementById("rule-test-filename"),
+        ruleTestSize: document.getElementById("rule-test-size"),
+        ruleTestBtn: document.getElementById("rule-test-btn"),
+        ruleTestResult: document.getElementById("rule-test-result"),
+        ruleFormTitle: document.getElementById("rule-form-title"),
+        rulesFileInput: document.getElementById("rules-file-input"),
+        rulesImportBtn: document.getElementById("rules-import-btn"),
+        rulesExportBtn: document.getElementById("rules-export-btn"),
+        ruleName: document.getElementById("rule-name"),
+        rulePriority: document.getElementById("rule-priority"),
+        ruleEnabled: document.getElementById("rule-enabled"),
+        ruleStop: document.getElementById("rule-stop"),
+        ruleCondUrl: document.getElementById("rule-cond-url"),
+        ruleCondHost: document.getElementById("rule-cond-host"),
+        ruleCondFilename: document.getElementById("rule-cond-filename"),
+        ruleCondExt: document.getElementById("rule-cond-ext"),
+        ruleCondMin: document.getElementById("rule-cond-min"),
+        ruleCondMax: document.getElementById("rule-cond-max"),
+        ruleActPkg: document.getElementById("rule-act-pkg"),
+        ruleActFile: document.getElementById("rule-act-file"),
+        ruleActDir: document.getElementById("rule-act-dir"),
+        ruleActPrio: document.getElementById("rule-act-prio"),
+        ruleActExtract: document.getElementById("rule-act-extract"),
+        ruleActDisable: document.getElementById("rule-act-disable"),
+        ruleSaveBtn: document.getElementById("rule-save-btn"),
+        ruleResetBtn: document.getElementById("rule-reset-btn"),
+        rulesList: document.getElementById("rules-list"),
+        hookName: document.getElementById("hook-name"),
+        hookEvent: document.getElementById("hook-event"),
+        hookType: document.getElementById("hook-type"),
+        hookEnabled: document.getElementById("hook-enabled"),
+        hookTarget: document.getElementById("hook-target"),
+        hookAddBtn: document.getElementById("hook-add-btn"),
+        hooksList: document.getElementById("hooks-list"),
+        settingsStatus: document.getElementById("settings-status"),
+      };
+
+      function showError(message) {
+        el.errorBannerText.textContent = message;
+        el.errorBanner.classList.add("visible");
+      }
+
+      function clearError() {
+        el.errorBanner.classList.remove("visible");
+        el.errorBannerText.textContent = "";
+      }
+
+      function setTab(tab) {
+        state.activeTab = tab;
+        const isGrabber = tab === "grabber";
+        el.tabGrabber.classList.toggle("active", isGrabber);
+        el.tabDownloads.classList.toggle("active", !isGrabber);
+        el.grabberToolbar.classList.toggle("hidden", !isGrabber);
+        el.viewGrabber.classList.toggle("hidden", !isGrabber);
+        el.viewDownloads.classList.toggle("hidden", isGrabber);
+      }
+
+      function formatBytes(bytes) {
+        if (bytes === null || bytes === undefined || Number.isNaN(bytes)) {
+          return "--";
+        }
+        if (bytes < 1024) {
+          return bytes + " B";
+        }
+        const units = ["KiB", "MiB", "GiB", "TiB"];
+        let val = bytes / 1024;
+        let idx = 0;
+        while (val >= 1024 && idx + 1 < units.length) {
+          val /= 1024;
+          idx++;
+        }
+        return val.toFixed(val >= 100 ? 1 : 2) + " " + units[idx];
+      }
+
+      function formatSpeed(bps) {
+        if (!bps || bps <= 0) {
+          return "--";
+        }
+        return formatBytes(bps) + "/s";
+      }
+
+      function formatEta(secs) {
+        if (secs === null || secs === undefined || secs < 0) {
+          return "--";
+        }
+        const h = Math.floor(secs / 3600);
+        const m = Math.floor((secs % 3600) / 60);
+        const s = Math.floor(secs % 60);
+        const pad = (n) => String(n).padStart(2, "0");
+        if (h > 0) {
+          return h + ":" + pad(m) + ":" + pad(s);
+        }
+        return pad(m) + ":" + pad(s);
+      }
+
+      function statusDisplay(status) {
+        switch (status) {
+          case "grabbed": return "Online";
+          case "offline": return "Offline";
+          case "queued": return "Queued";
+          case "downloading": return "Downloading";
+          case "paused": return "Paused";
+          case "completed": return "Completed";
+          case "extracting": return "Extracting...";
+          case "extracted": return "Extracted";
+          case "extract_failed": return "Extract Failed";
+          case "failed": return "Failed";
+          default: return status;
+        }
+      }
+
+      function createSvg(paths, viewBox = "0 0 16 16", size = 13) {
+        const ns = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(ns, "svg");
+        svg.setAttribute("width", String(size));
+        svg.setAttribute("height", String(size));
+        svg.setAttribute("viewBox", viewBox);
+        svg.setAttribute("aria-hidden", "true");
+        for (const item of paths) {
+          const node = document.createElementNS(ns, item.tag);
+          for (const [k, v] of Object.entries(item.attrs)) {
+            node.setAttribute(k, v);
+          }
+          svg.appendChild(node);
+        }
+        return svg;
+      }
+
+      function playIcon() {
+        return createSvg([{ tag: "polygon", attrs: { points: "4,2.5 13.5,8 4,13.5", fill: "currentColor" } }]);
+      }
+
+      function pauseIcon() {
+        return createSvg([
+          { tag: "rect", attrs: { x: "3.5", y: "3", width: "3", height: "10", fill: "currentColor" } },
+          { tag: "rect", attrs: { x: "9.5", y: "3", width: "3", height: "10", fill: "currentColor" } }
+        ]);
+      }
+
+      function trashIcon() {
+        return createSvg([{
+          tag: "path",
+          attrs: {
+            d: "M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5",
+            fill: "none",
+            stroke: "currentColor",
+            "stroke-width": "1.5"
+          }
+        }]);
+      }
+
+      function createPkgHeaderRow(pkg, colSpan) {
+        const tr = document.createElement("tr");
+        tr.className = "pkg-row";
+        const td = document.createElement("td");
+        td.colSpan = colSpan;
+        const wrap = document.createElement("div");
+        wrap.className = "pkg-header";
+
+        const name = document.createElement("span");
+        name.className = "pkg-name";
+        name.textContent = pkg.name;
+
+        const dir = document.createElement("span");
+        dir.className = "pkg-dir";
+        dir.textContent = pkg.save_dir;
+        dir.title = pkg.save_dir;
+
+        wrap.appendChild(name);
+        wrap.appendChild(dir);
+        td.appendChild(wrap);
+        tr.appendChild(td);
+        return tr;
+      }
+
+      function render() {
+        const grabberGroups = [];
+        const downloadGroups = [];
+        let grabberCount = 0;
+        let grabberOnlineCount = 0;
+        let downloadCount = 0;
+        let activeCount = 0;
+        let totalSpeedBps = 0;
+
+        for (const pkg of state.packages) {
+          const gItems = [];
+          const dItems = [];
+          for (const dl of pkg.downloads) {
+            if (GRABBER_STATUSES.has(dl.status)) {
+              gItems.push(dl);
+              grabberCount++;
+              if (dl.status === "grabbed") {
+                grabberOnlineCount++;
+              }
+            } else {
+              dItems.push(dl);
+              downloadCount++;
+              if (dl.status === "downloading") {
+                activeCount++;
+                const metrics = state.liveMetrics.get(dl.id);
+                if (metrics && metrics.speed_bps) {
+                  totalSpeedBps += metrics.speed_bps;
+                }
+              }
+            }
+          }
+          if (gItems.length > 0) {
+            grabberGroups.push({ pkg, items: gItems });
+          }
+          if (dItems.length > 0) {
+            downloadGroups.push({ pkg, items: dItems });
+          }
+        }
+
+        el.countGrabber.textContent = String(grabberCount);
+        el.countDownloads.textContent = String(downloadCount);
+        el.statActive.textContent = String(activeCount);
+        el.statSpeed.textContent = activeCount > 0 ? formatBytes(totalSpeedBps) + "/s" : "0 B/s";
+        el.statGrabbed.textContent = String(grabberCount);
+        el.statTotalItems.textContent = (grabberCount + downloadCount) + " total items";
+        el.startAllBtn.disabled = grabberOnlineCount === 0;
+
+        renderGrabberTable(grabberGroups);
+        renderDownloadsTable(downloadGroups);
+      }
+
+      function renderGrabberTable(groups) {
+        const tbody = el.grabberTbody;
+        tbody.textContent = "";
+
+        if (groups.length === 0) {
+          el.grabberTable.classList.add("hidden");
+          el.grabberEmpty.classList.remove("hidden");
+          return;
+        }
+
+        el.grabberTable.classList.remove("hidden");
+        el.grabberEmpty.classList.add("hidden");
+
+        for (const group of groups) {
+          tbody.appendChild(createPkgHeaderRow(group.pkg, 4));
+          for (const dl of group.items) {
+            const tr = document.createElement("tr");
+            tr.className = "item-row";
+
+            const tdName = document.createElement("td");
+            tdName.className = "cell-name";
+            const fname = document.createElement("div");
+            fname.className = "filename";
+            fname.textContent = dl.filename;
+            fname.title = dl.url;
+            const sub = document.createElement("div");
+            sub.className = dl.error ? "subline err-text" : "subline";
+            sub.textContent = dl.error ? dl.error : dl.url;
+            sub.title = dl.error || dl.url;
+            tdName.appendChild(fname);
+            tdName.appendChild(sub);
+
+            const tdSize = document.createElement("td");
+            tdSize.className = "text-right mono-num";
+            tdSize.textContent = formatBytes(dl.total_bytes);
+
+            const tdStatus = document.createElement("td");
+            const st = document.createElement("span");
+            st.className = "status-label " + (
+              dl.disabled
+                ? "status-disabled"
+                : (dl.status === "grabbed"
+                  ? "status-online"
+                  : (dl.status === "debrid_failed" ? "status-debrid_failed" : "status-offline"))
+            );
+            const prioSuffix = dl.priority && dl.priority !== "normal" ? (" [" + dl.priority + "]") : "";
+            st.textContent = dl.disabled
+              ? ("Disabled" + prioSuffix)
+              : (dl.status === "grabbed"
+                ? ((dl.is_media ? "Online (Media)" : (dl.supports_range ? "Online (Range)" : "Online")) + prioSuffix)
+                : (dl.status === "debrid_failed" ? "Debrid Failed" : "Offline"));
+            tdStatus.appendChild(st);
+
+            const tdActions = document.createElement("td");
+            const actions = document.createElement("div");
+            actions.className = "actions-cell";
+
+            let chosenFormatId = null;
+            if (dl.is_media && Array.isArray(dl.media_formats) && dl.media_formats.length > 0) {
+              chosenFormatId = state.selectedFormats.get(dl.id)
+                || dl.selected_format
+                || dl.media_formats[0].format_id;
+              state.selectedFormats.set(dl.id, chosenFormatId);
+
+              const fmtSelect = document.createElement("select");
+              fmtSelect.className = "format-select";
+              fmtSelect.disabled = dl.status !== "grabbed" || Boolean(dl.disabled);
+              fmtSelect.title = "Select media quality/format";
+              for (const fmt of dl.media_formats) {
+                const opt = document.createElement("option");
+                opt.value = fmt.format_id;
+                opt.textContent = fmt.filesize
+                  ? fmt.label + " (" + formatBytes(fmt.filesize) + ")"
+                  : fmt.label;
+                if (fmt.format_id === chosenFormatId) {
+                  opt.selected = true;
+                }
+                fmtSelect.appendChild(opt);
+              }
+              fmtSelect.addEventListener("change", () => {
+                state.selectedFormats.set(dl.id, fmtSelect.value);
+              });
+              actions.appendChild(fmtSelect);
+            }
+
+            const startBtn = document.createElement("button");
+            startBtn.type = "button";
+            startBtn.className = "btn-row-start";
+            startBtn.disabled = dl.status !== "grabbed" || Boolean(dl.disabled);
+            startBtn.title = "Start Download";
+            startBtn.appendChild(playIcon());
+            const startLbl = document.createElement("span");
+            startLbl.textContent = "Start Download";
+            startBtn.appendChild(startLbl);
+            startBtn.addEventListener("click", () => {
+              const fmtId = dl.is_media ? (state.selectedFormats.get(dl.id) || chosenFormatId) : null;
+              actionDownload(dl.id, "start", fmtId);
+            });
+
+            const rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "btn-icon danger";
+            rmBtn.title = "Remove";
+            rmBtn.appendChild(trashIcon());
+            rmBtn.addEventListener("click", () => actionDownload(dl.id, "remove"));
+
+            actions.appendChild(startBtn);
+            actions.appendChild(rmBtn);
+            tdActions.appendChild(actions);
+
+            tr.appendChild(tdName);
+            tr.appendChild(tdSize);
+            tr.appendChild(tdStatus);
+            tr.appendChild(tdActions);
+            tbody.appendChild(tr);
+          }
+        }
+      }
+
+      function renderDownloadsTable(groups) {
+        const tbody = el.downloadsTbody;
+        tbody.textContent = "";
+
+        if (groups.length === 0) {
+          el.downloadsTable.classList.add("hidden");
+          el.downloadsEmpty.classList.remove("hidden");
+          return;
+        }
+
+        el.downloadsTable.classList.remove("hidden");
+        el.downloadsEmpty.classList.add("hidden");
+
+        for (const group of groups) {
+          tbody.appendChild(createPkgHeaderRow(group.pkg, 7));
+          for (const dl of group.items) {
+            const tr = document.createElement("tr");
+            tr.className = "item-row";
+
+            const tdName = document.createElement("td");
+            tdName.className = "cell-name";
+            const fname = document.createElement("div");
+            fname.className = "filename";
+            fname.textContent = dl.filename;
+            fname.title = dl.url;
+            const sub = document.createElement("div");
+            sub.className = dl.error ? "subline err-text" : "subline";
+            sub.textContent = dl.error ? dl.error : dl.url;
+            sub.title = dl.error || dl.url;
+            tdName.appendChild(fname);
+            tdName.appendChild(sub);
+
+            const tdSize = document.createElement("td");
+            tdSize.className = "text-right mono-num";
+            tdSize.textContent = dl.total_bytes !== null && dl.total_bytes !== undefined
+              ? formatBytes(dl.downloaded_bytes) + " / " + formatBytes(dl.total_bytes)
+              : formatBytes(dl.downloaded_bytes);
+
+            const tdProgress = document.createElement("td");
+            const progWrap = document.createElement("div");
+            progWrap.className = "progress-wrap";
+            const track = document.createElement("div");
+            track.className = "progress-track";
+            const fill = document.createElement("div");
+            let pct = 0;
+            const isFinishedBytes =
+              dl.status === "completed" ||
+              dl.status === "extracting" ||
+              dl.status === "extracted" ||
+              dl.status === "extract_failed";
+            if (isFinishedBytes) {
+              pct = 100;
+            } else if (dl.total_bytes && dl.total_bytes > 0) {
+              pct = Math.min(100, (dl.downloaded_bytes / dl.total_bytes) * 100);
+            }
+            fill.className = "progress-fill " + dl.status;
+            fill.style.width = pct.toFixed(1) + "%";
+            track.appendChild(fill);
+            const pctSpan = document.createElement("span");
+            pctSpan.className = "progress-pct mono-num";
+            pctSpan.textContent = dl.total_bytes === null && !isFinishedBytes
+              ? "--"
+              : pct.toFixed(1) + "%";
+            progWrap.appendChild(track);
+            progWrap.appendChild(pctSpan);
+            tdProgress.appendChild(progWrap);
+
+            const metrics = state.liveMetrics.get(dl.id);
+            const tdSpeed = document.createElement("td");
+            tdSpeed.className = "text-right mono-num";
+            tdSpeed.textContent = dl.status === "downloading" && metrics
+              ? formatSpeed(metrics.speed_bps)
+              : "--";
+
+            const tdEta = document.createElement("td");
+            tdEta.className = "text-right mono-num";
+            tdEta.textContent = dl.status === "downloading" && metrics
+              ? formatEta(metrics.eta_secs)
+              : (isFinishedBytes ? "00:00" : "--");
+
+            const tdStatus = document.createElement("td");
+            const st = document.createElement("span");
+            st.className = "status-label status-" + dl.status;
+            st.textContent = statusDisplay(dl.status);
+            tdStatus.appendChild(st);
+
+            const tdActions = document.createElement("td");
+            const actions = document.createElement("div");
+            actions.className = "actions-cell";
+
+            if (dl.status === "downloading" || dl.status === "queued") {
+              const pauseBtn = document.createElement("button");
+              pauseBtn.type = "button";
+              pauseBtn.className = "btn-icon";
+              pauseBtn.title = "Pause";
+              pauseBtn.appendChild(pauseIcon());
+              pauseBtn.addEventListener("click", () => actionDownload(dl.id, "pause"));
+              actions.appendChild(pauseBtn);
+            } else if (dl.status === "paused" || dl.status === "failed") {
+              const startBtn = document.createElement("button");
+              startBtn.type = "button";
+              startBtn.className = "btn-icon";
+              startBtn.title = "Resume";
+              startBtn.appendChild(playIcon());
+              startBtn.addEventListener("click", () => actionDownload(dl.id, "start"));
+              actions.appendChild(startBtn);
+            }
+
+            const rmBtn = document.createElement("button");
+            rmBtn.type = "button";
+            rmBtn.className = "btn-icon danger";
+            rmBtn.title = "Remove";
+            rmBtn.appendChild(trashIcon());
+            rmBtn.addEventListener("click", () => actionDownload(dl.id, "remove"));
+            actions.appendChild(rmBtn);
+
+            tdActions.appendChild(actions);
+
+            tr.appendChild(tdName);
+            tr.appendChild(tdSize);
+            tr.appendChild(tdProgress);
+            tr.appendChild(tdSpeed);
+            tr.appendChild(tdEta);
+            tr.appendChild(tdStatus);
+            tr.appendChild(tdActions);
+            tbody.appendChild(tr);
+          }
+        }
+      }
+
+      async function fetchPackages() {
+        try {
+          const resp = await apiFetch("/api/packages");
+          if (!resp.ok) {
+            throw new Error("HTTP " + resp.status);
+          }
+          state.packages = await resp.json();
+          render();
+        } catch (err) {
+          showError("Failed to load packages: " + err.message);
+        }
+      }
+
+      async function probeFromInput() {
+        const raw = el.urlInput.value.trim();
+        if (!raw || state.probing) {
+          return;
+        }
+        const urls = raw.split(/[\s\r\n]+/).filter(Boolean);
+        if (urls.length === 0) {
+          return;
+        }
+
+        clearError();
+        state.probing = true;
+        el.probeBtn.disabled = true;
+        el.probeBtnLabel.textContent = "Probing...";
+
+        try {
+          const resp = await apiFetch("/api/grab", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              urls,
+              media: Boolean(el.mediaModeToggle.checked),
+            }),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          el.urlInput.value = "";
+          await fetchPackages();
+        } catch (err) {
+          showError("Probe failed: " + err.message);
+        } finally {
+          state.probing = false;
+          el.probeBtn.disabled = false;
+          el.probeBtnLabel.textContent = "Probe URLs";
+        }
+      }
+
+      async function actionDownload(id, action, formatId = null) {
+        clearError();
+        try {
+          const fetchOpts = { method: "POST" };
+          if (action === "start" && formatId) {
+            fetchOpts.headers = { "Content-Type": "application/json" };
+            fetchOpts.body = JSON.stringify({ format_id: formatId });
+          }
+          const resp = await apiFetch("/api/downloads/" + encodeURIComponent(id) + "/" + action, fetchOpts);
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          if (action === "remove") {
+            removeDownloadFromState(id);
+            render();
+          } else {
+            await fetchPackages();
+          }
+        } catch (err) {
+          showError("Action failed: " + err.message);
+        }
+      }
+
+      async function importContainerFile(file) {
+        if (!file || state.probing) {
+          return;
+        }
+        clearError();
+        state.probing = true;
+        el.importContainerBtn.disabled = true;
+        el.probeBtn.disabled = true;
+        el.probeBtnLabel.textContent = "Importing...";
+
+        try {
+          const buf = await file.arrayBuffer();
+          const resp = await apiFetch("/api/grab/container", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-Filename": file.name || "container.dlc",
+            },
+            body: buf,
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          await fetchPackages();
+        } catch (err) {
+          showError("Container import failed: " + err.message);
+        } finally {
+          state.probing = false;
+          el.importContainerBtn.disabled = false;
+          el.probeBtn.disabled = false;
+          el.probeBtnLabel.textContent = "Probe URLs";
+        }
+      }
+
+      async function startAllGrabbed() {
+        clearError();
+        const prioRank = { high: 2, normal: 1, low: 0 };
+        const items = [];
+        for (const pkg of state.packages) {
+          for (const dl of pkg.downloads) {
+            if (dl.status === "grabbed" && !dl.disabled) {
+              const fmtId = dl.is_media
+                ? (state.selectedFormats.get(dl.id)
+                  || dl.selected_format
+                  || (dl.media_formats && dl.media_formats[0] ? dl.media_formats[0].format_id : null))
+                : null;
+              items.push({ id: dl.id, format_id: fmtId, rank: prioRank[dl.priority || "normal"] ?? 1 });
+            }
+          }
+        }
+        items.sort((a, b) => b.rank - a.rank);
+        for (const item of items) {
+          try {
+            const fetchOpts = { method: "POST" };
+            if (item.format_id) {
+              fetchOpts.headers = { "Content-Type": "application/json" };
+              fetchOpts.body = JSON.stringify({ format_id: item.format_id });
+            }
+            const resp = await apiFetch("/api/downloads/" + encodeURIComponent(item.id) + "/start", fetchOpts);
+            if (!resp.ok) {
+              const data = await resp.json().catch(() => ({}));
+              showError(data.error || ("Failed to start download " + item.id));
+            }
+          } catch (err) {
+            showError("Failed to start download: " + err.message);
+          }
+        }
+        await fetchPackages();
+      }
+
+      function removeDownloadFromState(downloadId) {
+        state.liveMetrics.delete(downloadId);
+        state.selectedFormats.delete(downloadId);
+        state.packages = state.packages
+          .map((pkg) => ({
+            ...pkg,
+            downloads: pkg.downloads.filter((d) => d.id !== downloadId),
+          }))
+          .filter((pkg) => pkg.downloads.length > 0);
+      }
+
+      function applyProgressEvent(ev) {
+        if (ev.status === "removed") {
+          removeDownloadFromState(ev.download_id);
+          render();
+          return;
+        }
+
+        let found = false;
+        for (const pkg of state.packages) {
+          for (const dl of pkg.downloads) {
+            if (dl.id === ev.download_id) {
+              dl.downloaded_bytes = ev.downloaded_bytes;
+              if (ev.total_bytes !== null && ev.total_bytes !== undefined) {
+                dl.total_bytes = ev.total_bytes;
+              }
+              dl.status = ev.status;
+              dl.error = ev.error ?? null;
+              if (ev.status === "downloading") {
+                state.liveMetrics.set(ev.download_id, {
+                  speed_bps: ev.speed_bps,
+                  eta_secs: ev.eta_secs,
+                });
+              } else {
+                state.liveMetrics.delete(ev.download_id);
+              }
+              found = true;
+              break;
+            }
+          }
+          if (found) break;
+        }
+
+        if (!found && !state.refreshPending) {
+          state.refreshPending = true;
+          fetchPackages().finally(() => {
+            state.refreshPending = false;
+          });
+          return;
+        }
+
+        render();
+      }
+
+      function setWsStatus(live) {
+        state.wsConnected = live;
+        el.wsDot.classList.toggle("live", live);
+        el.wsDot.classList.toggle("offline", !live);
+        el.wsLabel.textContent = live ? "Connected" : "Reconnecting";
+      }
+
+      function connectWebSocket(backoffMs = 500) {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const tokenQuery = API_TOKEN ? ("?token=" + encodeURIComponent(API_TOKEN)) : "";
+        const ws = new WebSocket(proto + "//" + window.location.host + "/api/ws" + tokenQuery);
+
+        ws.addEventListener("open", () => {
+          setWsStatus(true);
+          fetchPackages();
+        });
+
+        ws.addEventListener("message", (event) => {
+          try {
+            const payload = JSON.parse(event.data);
+            applyProgressEvent(payload);
+          } catch (_) {
+            // Ignore malformed message frames
+          }
+        });
+
+        ws.addEventListener("close", () => {
+          setWsStatus(false);
+          const nextBackoff = Math.min(backoffMs * 2, 5000);
+          window.setTimeout(() => connectWebSocket(nextBackoff), backoffMs);
+        });
+
+        ws.addEventListener("error", () => {
+          ws.close();
+        });
+      }
+
+      function setModalStatus(text, kind = "") {
+        el.settingsStatus.textContent = text;
+        el.settingsStatus.className = "modal-status" + (kind ? " " + kind : "");
+      }
+
+      function applySettingsView(view) {
+        el.setDownloadDir.value = view.download_dir || "";
+        el.setIncompleteDir.value = view.incomplete_dir || "";
+        el.setDefaultChunks.value = String(view.default_chunks || 4);
+
+        const tlsCompiled = Boolean(view.browser_tls_compiled);
+        for (const opt of el.setTlsProfile.options) {
+          if (opt.value !== "standard") {
+            opt.disabled = !tlsCompiled;
+          }
+        }
+        el.setTlsProfile.value = tlsCompiled ? (view.tls_profile || "chrome") : "standard";
+        el.setTlsStatus.textContent = tlsCompiled
+          ? "Browser TLS enabled (wreq)"
+          : "Not compiled in this build (use --features browser-tls)";
+        el.setTlsStatus.className = tlsCompiled ? "field-hint configured" : "field-hint";
+
+        el.setRdKey.value = "";
+        el.setTbKey.value = "";
+        el.setAdKey.value = "";
+
+        if (view.real_debrid_configured) {
+          el.setRdStatus.textContent = "Configured (" + (view.real_debrid_hint || "****") + ")";
+          el.setRdStatus.classList.add("configured");
+          el.setRdClearBtn.disabled = false;
+        } else {
+          el.setRdStatus.textContent = "Not configured";
+          el.setRdStatus.classList.remove("configured");
+          el.setRdClearBtn.disabled = true;
+        }
+
+        if (view.torbox_configured) {
+          el.setTbStatus.textContent = "Configured (" + (view.torbox_hint || "****") + ")";
+          el.setTbStatus.classList.add("configured");
+          el.setTbClearBtn.disabled = false;
+        } else {
+          el.setTbStatus.textContent = "Not configured";
+          el.setTbStatus.classList.remove("configured");
+          el.setTbClearBtn.disabled = true;
+        }
+
+        if (view.alldebrid_configured) {
+          el.setAdStatus.textContent = "Configured (" + (view.alldebrid_hint || "****") + ")";
+          el.setAdStatus.classList.add("configured");
+          el.setAdClearBtn.disabled = false;
+        } else {
+          el.setAdStatus.textContent = "Not configured";
+          el.setAdStatus.classList.remove("configured");
+          el.setAdClearBtn.disabled = true;
+        }
+
+        el.setDebridPriority.value = view.debrid_priority || "real_debrid,torbox,alldebrid";
+        el.setDebridNoFreeFallback.checked = Boolean(view.debrid_no_free_fallback);
+        el.setCookiesCount.textContent = String(view.cookies_count ?? 0);
+        el.setDeleteAfterExtract.checked = Boolean(view.delete_after_extract);
+        el.setClipboardWatch.checked = view.clipboard_watch !== false;
+        el.setCnlEnable.checked = Boolean(view.enable_cnl);
+        el.setYtdlpPath.value = view.ytdlp_path || "";
+        el.setFfmpegPath.value = view.ffmpeg_path || "";
+      }
+
+      function renderPasswordsList(items) {
+        el.passwordList.textContent = "";
+        if (!items || items.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "sub-list-empty";
+          empty.textContent = "No saved passwords";
+          el.passwordList.appendChild(empty);
+          return;
+        }
+        for (const item of items) {
+          const row = document.createElement("div");
+          row.className = "sub-list-row";
+          const pw = document.createElement("span");
+          pw.className = "sub-list-main mono-num";
+          pw.textContent = item.password;
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn-icon danger";
+          rmBtn.title = "Delete password";
+          rmBtn.appendChild(trashIcon());
+          rmBtn.addEventListener("click", () => deletePassword(item.id));
+          row.appendChild(pw);
+          row.appendChild(rmBtn);
+          el.passwordList.appendChild(row);
+        }
+      }
+
+      function renderPluginsList(plugins) {
+        el.pluginsList.textContent = "";
+        if (!plugins || plugins.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "sub-list-empty";
+          empty.textContent = "No plugins loaded";
+          el.pluginsList.appendChild(empty);
+          return;
+        }
+        for (const plugin of plugins) {
+          const row = document.createElement("div");
+          row.className = "sub-list-row";
+          const name = document.createElement("span");
+          name.className = "sub-list-main";
+          name.textContent = plugin.name;
+          name.title = plugin.filename;
+          const domains = document.createElement("span");
+          domains.className = "sub-list-meta mono-num";
+          domains.textContent = (plugin.domains || []).join(", ");
+          domains.title = plugin.filename;
+          row.appendChild(name);
+          row.appendChild(domains);
+          el.pluginsList.appendChild(row);
+        }
+      }
+
+      async function fetchPasswords() {
+        const resp = await apiFetch("/api/passwords");
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status);
+        }
+        renderPasswordsList(await resp.json());
+      }
+
+      async function fetchPlugins() {
+        const resp = await apiFetch("/api/plugins");
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status);
+        }
+        renderPluginsList(await resp.json());
+      }
+
+      function renderToolsList(tools) {
+        el.toolsList.textContent = "";
+        const entries = [
+          { label: "7z", value: tools && tools["7z"] },
+          { label: "unrar", value: tools && tools.unrar },
+          { label: "yt-dlp", value: tools && tools["yt-dlp"] },
+          { label: "ffmpeg", value: tools && tools.ffmpeg },
+        ];
+        for (const entry of entries) {
+          const row = document.createElement("div");
+          row.className = "sub-list-row";
+          const name = document.createElement("span");
+          name.className = "sub-list-main mono-num";
+          name.textContent = entry.label;
+          const status = document.createElement("span");
+          status.className = "sub-list-meta mono-num " + (entry.value ? "tool-status-found" : "tool-status-missing");
+          status.textContent = entry.value || "Not detected";
+          if (entry.value) {
+            status.title = entry.value;
+          }
+          row.appendChild(name);
+          row.appendChild(status);
+          el.toolsList.appendChild(row);
+        }
+      }
+
+      async function fetchTools() {
+        const resp = await apiFetch("/api/tools");
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status);
+        }
+        renderToolsList(await resp.json());
+      }
+
+      function setModalTab(tab) {
+        state.activeModalTab = tab;
+        const isGeneral = tab === "general";
+        const isRules = tab === "rules";
+        const isHooks = tab === "hooks";
+        el.modalTabGeneral.classList.toggle("active", isGeneral);
+        el.modalTabRules.classList.toggle("active", isRules);
+        el.modalTabHooks.classList.toggle("active", isHooks);
+        el.modalPanelGeneral.classList.toggle("hidden", !isGeneral);
+        el.modalPanelRules.classList.toggle("hidden", !isRules);
+        el.modalPanelHooks.classList.toggle("hidden", !isHooks);
+        el.settingsSaveBtn.classList.toggle("hidden", !isGeneral);
+      }
+
+      function renderRulesList(rules) {
+        state.rules = rules || [];
+        el.rulesList.textContent = "";
+        if (state.rules.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "sub-list-empty";
+          empty.textContent = "No packagizer rules configured";
+          el.rulesList.appendChild(empty);
+          return;
+        }
+        for (const rule of state.rules) {
+          const row = document.createElement("div");
+          row.className = "sub-list-row";
+          const main = document.createElement("span");
+          main.className = "sub-list-main";
+          main.textContent = "[" + rule.priority + "] " + rule.name + (rule.enabled ? "" : " (disabled)");
+          main.title = JSON.stringify({ conditions: rule.conditions, actions: rule.actions });
+
+          const meta = document.createElement("span");
+          meta.className = "sub-list-meta mono-num";
+          meta.textContent = rule.stop_on_match ? "stop" : "chain";
+
+          const actions = document.createElement("div");
+          actions.className = "modal-footer-actions";
+
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "btn btn-compact";
+          editBtn.textContent = "Edit";
+          editBtn.addEventListener("click", () => populateRuleForm(rule));
+
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn-icon danger";
+          rmBtn.title = "Delete rule";
+          rmBtn.appendChild(trashIcon());
+          rmBtn.addEventListener("click", () => deleteRule(rule.id));
+
+          actions.appendChild(meta);
+          actions.appendChild(editBtn);
+          actions.appendChild(rmBtn);
+          row.appendChild(main);
+          row.appendChild(actions);
+          el.rulesList.appendChild(row);
+        }
+      }
+
+      function resetRuleForm() {
+        state.editingRuleId = null;
+        el.ruleFormTitle.textContent = "Add Packagizer Rule";
+        el.ruleSaveBtn.textContent = "Add Rule";
+        el.ruleName.value = "";
+        el.rulePriority.value = "10";
+        el.ruleEnabled.checked = true;
+        el.ruleStop.checked = false;
+        el.ruleCondUrl.value = "";
+        el.ruleCondHost.value = "";
+        el.ruleCondFilename.value = "";
+        el.ruleCondExt.value = "";
+        el.ruleCondMin.value = "";
+        el.ruleCondMax.value = "";
+        el.ruleActPkg.value = "";
+        el.ruleActFile.value = "";
+        el.ruleActDir.value = "";
+        el.ruleActPrio.value = "";
+        el.ruleActExtract.value = "";
+        el.ruleActDisable.checked = false;
+      }
+
+      function populateRuleForm(rule) {
+        state.editingRuleId = rule.id;
+        el.ruleFormTitle.textContent = "Edit Rule: " + rule.name;
+        el.ruleSaveBtn.textContent = "Update Rule";
+        el.ruleName.value = rule.name || "";
+        el.rulePriority.value = String(rule.priority ?? 0);
+        el.ruleEnabled.checked = Boolean(rule.enabled);
+        el.ruleStop.checked = Boolean(rule.stop_on_match);
+        el.ruleCondUrl.value = (rule.conditions && rule.conditions.url) || "";
+        el.ruleCondHost.value = (rule.conditions && rule.conditions.host) || "";
+        el.ruleCondFilename.value = (rule.conditions && rule.conditions.filename) || "";
+        el.ruleCondExt.value = (rule.conditions && rule.conditions.extension) || "";
+        el.ruleCondMin.value = (rule.conditions && rule.conditions.min_size_bytes != null) ? String(rule.conditions.min_size_bytes) : "";
+        el.ruleCondMax.value = (rule.conditions && rule.conditions.max_size_bytes != null) ? String(rule.conditions.max_size_bytes) : "";
+        el.ruleActPkg.value = (rule.actions && rule.actions.package_name) || "";
+        el.ruleActFile.value = (rule.actions && rule.actions.filename) || "";
+        el.ruleActDir.value = (rule.actions && rule.actions.save_dir) || "";
+        el.ruleActPrio.value = (rule.actions && rule.actions.priority) || "";
+        el.ruleActExtract.value = (rule.actions && typeof rule.actions.auto_extract === "boolean") ? String(rule.actions.auto_extract) : "";
+        el.ruleActDisable.checked = Boolean(rule.actions && rule.actions.disable);
+      }
+
+      function buildRuleInputFromForm() {
+        const optStr = (v) => {
+          const t = v.trim();
+          return t ? t : null;
+        };
+        const optNum = (v) => {
+          const n = Number.parseInt(v, 10);
+          return Number.isFinite(n) && n >= 0 ? n : null;
+        };
+        const prioVal = optStr(el.ruleActPrio.value);
+        const extVal = el.ruleActExtract.value === "true" ? true : (el.ruleActExtract.value === "false" ? false : null);
+        return {
+          name: el.ruleName.value.trim(),
+          enabled: el.ruleEnabled.checked,
+          priority: Number.parseInt(el.rulePriority.value, 10) || 0,
+          stop_on_match: el.ruleStop.checked,
+          conditions: {
+            url: optStr(el.ruleCondUrl.value),
+            host: optStr(el.ruleCondHost.value),
+            filename: optStr(el.ruleCondFilename.value),
+            extension: optStr(el.ruleCondExt.value),
+            min_size_bytes: optNum(el.ruleCondMin.value),
+            max_size_bytes: optNum(el.ruleCondMax.value),
+          },
+          actions: {
+            package_name: optStr(el.ruleActPkg.value),
+            filename: optStr(el.ruleActFile.value),
+            save_dir: optStr(el.ruleActDir.value),
+            auto_extract: extVal,
+            priority: prioVal,
+            disable: el.ruleActDisable.checked ? true : null,
+          },
+        };
+      }
+
+      async function fetchRules() {
+        const resp = await apiFetch("/api/rules");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        renderRulesList(await resp.json());
+      }
+
+      async function saveRule() {
+        setModalStatus("");
+        const payload = buildRuleInputFromForm();
+        if (!payload.name) {
+          setModalStatus("Rule name is required.", "err");
+          return;
+        }
+        const isEdit = Boolean(state.editingRuleId);
+        const endpoint = isEdit ? ("/api/rules/" + encodeURIComponent(state.editingRuleId)) : "/api/rules";
+        try {
+          const resp = await apiFetch(endpoint, {
+            method: isEdit ? "PUT" : "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          resetRuleForm();
+          await fetchRules();
+          setModalStatus(isEdit ? "Rule updated." : "Rule added.", "ok");
+        } catch (err) {
+          setModalStatus("Rule error: " + err.message, "err");
+        }
+      }
+
+      async function deleteRule(id) {
+        setModalStatus("");
+        try {
+          const resp = await apiFetch("/api/rules/" + encodeURIComponent(id), { method: "DELETE" });
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          if (state.editingRuleId === id) resetRuleForm();
+          await fetchRules();
+          setModalStatus("Rule deleted.", "ok");
+        } catch (err) {
+          setModalStatus("Delete rule failed: " + err.message, "err");
+        }
+      }
+
+      async function runRuleTest() {
+        const url = el.ruleTestUrl.value.trim();
+        if (!url) {
+          setModalStatus("Enter a sample URL to test.", "err");
+          return;
+        }
+        setModalStatus("");
+        const sizeNum = Number.parseInt(el.ruleTestSize.value, 10);
+        try {
+          const resp = await apiFetch("/api/rules/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url,
+              filename: el.ruleTestFilename.value.trim() || null,
+              size_bytes: Number.isFinite(sizeNum) && sizeNum >= 0 ? sizeNum : null,
+            }),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const evalRes = await resp.json();
+          const matched = (evalRes.matched_rule_names && evalRes.matched_rule_names.length > 0)
+            ? evalRes.matched_rule_names.join(" -> ")
+            : "None (defaults applied)";
+          el.ruleTestResult.textContent =
+            "Matched:      " + matched + "\n" +
+            "Package Name: " + evalRes.package_name + "\n" +
+            "Filename:     " + evalRes.filename + "\n" +
+            "Save Dir:     " + evalRes.save_dir + "\n" +
+            "Priority:     " + evalRes.priority + " | Auto-Extract: " + evalRes.auto_extract + " | Disabled: " + evalRes.disabled;
+          el.ruleTestResult.classList.remove("hidden");
+        } catch (err) {
+          setModalStatus("Rule test failed: " + err.message, "err");
+        }
+      }
+
+      function exportRulesJson() {
+        const blob = new Blob([JSON.stringify(state.rules, null, 2)], { type: "application/json" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "winchr_rules.json";
+        a.click();
+        URL.revokeObjectURL(a.href);
+        setModalStatus("Exported " + state.rules.length + " rule(s).", "ok");
+      }
+
+      async function importRulesJsonFile(file) {
+        if (!file) return;
+        setModalStatus("");
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          const resp = await apiFetch("/api/rules/import", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(parsed),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const updated = await resp.json();
+          renderRulesList(updated);
+          setModalStatus("Imported rules cleanly (" + updated.length + " total).", "ok");
+        } catch (err) {
+          setModalStatus("Rule JSON import failed: " + err.message, "err");
+        }
+      }
+
+      function renderHooksList(hooks) {
+        state.hooks = hooks || [];
+        el.hooksList.textContent = "";
+        if (state.hooks.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "sub-list-empty";
+          empty.textContent = "No post-processing hooks configured";
+          el.hooksList.appendChild(empty);
+          return;
+        }
+        for (const hook of state.hooks) {
+          const row = document.createElement("div");
+          row.className = "sub-list-row";
+          const main = document.createElement("span");
+          main.className = "sub-list-main";
+          main.textContent = hook.name;
+          main.title = hook.target;
+
+          const meta = document.createElement("span");
+          meta.className = "sub-list-meta mono-num";
+          meta.textContent = hook.event + " (" + hook.hook_type + ")";
+          meta.title = hook.target;
+
+          const actions = document.createElement("div");
+          actions.className = "modal-footer-actions";
+
+          const testBtn = document.createElement("button");
+          testBtn.type = "button";
+          testBtn.className = "btn btn-compact";
+          testBtn.textContent = "Test";
+          testBtn.addEventListener("click", () => testHook(hook.id));
+
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn-icon danger";
+          rmBtn.title = "Delete hook";
+          rmBtn.appendChild(trashIcon());
+          rmBtn.addEventListener("click", () => deleteHook(hook.id));
+
+          actions.appendChild(meta);
+          actions.appendChild(testBtn);
+          actions.appendChild(rmBtn);
+          row.appendChild(main);
+          row.appendChild(actions);
+          el.hooksList.appendChild(row);
+        }
+      }
+
+      async function fetchHooks() {
+        const resp = await apiFetch("/api/hooks");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        renderHooksList(await resp.json());
+      }
+
+      async function addHook() {
+        setModalStatus("");
+        const payload = {
+          name: el.hookName.value.trim(),
+          event: el.hookEvent.value,
+          hook_type: el.hookType.value,
+          target: el.hookTarget.value.trim(),
+          enabled: el.hookEnabled.checked,
+        };
+        if (!payload.name || !payload.target) {
+          setModalStatus("Hook name and target are required.", "err");
+          return;
+        }
+        try {
+          const resp = await apiFetch("/api/hooks", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          el.hookName.value = "";
+          el.hookTarget.value = "";
+          await fetchHooks();
+          setModalStatus("Hook saved.", "ok");
+        } catch (err) {
+          setModalStatus("Hook save failed: " + err.message, "err");
+        }
+      }
+
+      async function deleteHook(id) {
+        setModalStatus("");
+        try {
+          const resp = await apiFetch("/api/hooks/" + encodeURIComponent(id), { method: "DELETE" });
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          await fetchHooks();
+          setModalStatus("Hook deleted.", "ok");
+        } catch (err) {
+          setModalStatus("Delete hook failed: " + err.message, "err");
+        }
+      }
+
+      async function testHook(id) {
+        setModalStatus("Running hook test...");
+        try {
+          const resp = await apiFetch("/api/hooks/" + encodeURIComponent(id) + "/test", { method: "POST" });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const res = await resp.json();
+          setModalStatus(
+            (res.ok ? "Hook test OK: " : "Hook test failed: ") + res.detail,
+            res.ok ? "ok" : "err"
+          );
+        } catch (err) {
+          setModalStatus("Hook test error: " + err.message, "err");
+        }
+      }
+
+      async function openSettingsModal() {
+        setModalStatus("");
+        setModalTab("general");
+        el.settingsModal.classList.remove("hidden");
+        try {
+          const [settingsResp, pwResp, pluginsResp, toolsResp, rulesResp, hooksResp] = await Promise.all([
+            apiFetch("/api/settings"),
+            apiFetch("/api/passwords"),
+            apiFetch("/api/plugins"),
+            apiFetch("/api/tools"),
+            apiFetch("/api/rules"),
+            apiFetch("/api/hooks"),
+          ]);
+          if (!settingsResp.ok) {
+            throw new Error("HTTP " + settingsResp.status);
+          }
+          applySettingsView(await settingsResp.json());
+          if (pwResp.ok) {
+            renderPasswordsList(await pwResp.json());
+          }
+          if (pluginsResp.ok) {
+            renderPluginsList(await pluginsResp.json());
+          }
+          if (toolsResp.ok) {
+            renderToolsList(await toolsResp.json());
+          }
+          if (rulesResp.ok) {
+            renderRulesList(await rulesResp.json());
+          }
+          if (hooksResp.ok) {
+            renderHooksList(await hooksResp.json());
+          }
+        } catch (err) {
+          setModalStatus("Failed to load settings: " + err.message, "err");
+        }
+      }
+
+      function closeSettingsModal() {
+        el.settingsModal.classList.add("hidden");
+      }
+
+      async function saveSettings() {
+        setModalStatus("");
+        const chunks = Number.parseInt(el.setDefaultChunks.value, 10);
+        if (!Number.isFinite(chunks) || chunks < 1) {
+          setModalStatus("Default chunks must be at least 1.", "err");
+          return;
+        }
+
+        const payload = {
+          download_dir: el.setDownloadDir.value.trim(),
+          incomplete_dir: el.setIncompleteDir.value.trim(),
+          default_chunks: chunks,
+          tls_profile: el.setTlsProfile.value,
+          debrid_priority: el.setDebridPriority.value.trim() || "real_debrid,torbox,alldebrid",
+          debrid_no_free_fallback: el.setDebridNoFreeFallback.checked,
+          delete_after_extract: el.setDeleteAfterExtract.checked,
+          clipboard_watch: el.setClipboardWatch.checked,
+          enable_cnl: el.setCnlEnable.checked,
+          ytdlp_path: el.setYtdlpPath.value.trim(),
+          ffmpeg_path: el.setFfmpegPath.value.trim(),
+        };
+        const rdVal = el.setRdKey.value.trim();
+        if (rdVal) {
+          payload.real_debrid_key = rdVal;
+        }
+        const tbVal = el.setTbKey.value.trim();
+        if (tbVal) {
+          payload.torbox_key = tbVal;
+        }
+        const adVal = el.setAdKey.value.trim();
+        if (adVal) {
+          payload.alldebrid_key = adVal;
+        }
+
+        el.settingsSaveBtn.disabled = true;
+        try {
+          const resp = await apiFetch("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const view = await resp.json();
+          applySettingsView(view);
+          fetchTools().catch(() => {});
+          setModalStatus("Settings saved.", "ok");
+        } catch (err) {
+          setModalStatus("Save failed: " + err.message, "err");
+        } finally {
+          el.settingsSaveBtn.disabled = false;
+        }
+      }
+
+      async function clearDebridKey(field) {
+        setModalStatus("");
+        const payload = {};
+        payload[field] = "";
+        try {
+          const resp = await apiFetch("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const view = await resp.json();
+          applySettingsView(view);
+          setModalStatus("API key cleared.", "ok");
+        } catch (err) {
+          setModalStatus("Failed to clear key: " + err.message, "err");
+        }
+      }
+
+      async function importCookiesText() {
+        const text = el.cookiesTextarea.value;
+        if (!text.trim()) {
+          setModalStatus("Paste cookies.txt content or load a file first.", "err");
+          return;
+        }
+        setModalStatus("");
+        el.cookiesImportBtn.disabled = true;
+        try {
+          const resp = await apiFetch("/api/cookies/import", {
+            method: "POST",
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+            body: text,
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const data = await resp.json();
+          el.setCookiesCount.textContent = String(data.total ?? 0);
+          el.cookiesTextarea.value = "";
+          setModalStatus("Imported " + data.imported + " cookie(s).", "ok");
+        } catch (err) {
+          setModalStatus("Cookie import failed: " + err.message, "err");
+        } finally {
+          el.cookiesImportBtn.disabled = false;
+        }
+      }
+
+      async function clearCookieJar() {
+        setModalStatus("");
+        try {
+          const resp = await apiFetch("/api/cookies", { method: "DELETE" });
+          if (!resp.ok) {
+            throw new Error("HTTP " + resp.status);
+          }
+          el.setCookiesCount.textContent = "0";
+          setModalStatus("Cookie jar cleared.", "ok");
+        } catch (err) {
+          setModalStatus("Failed to clear cookies: " + err.message, "err");
+        }
+      }
+
+      async function addPassword() {
+        const pw = el.passwordInput.value;
+        if (!pw) {
+          setModalStatus("Enter a password first.", "err");
+          return;
+        }
+        setModalStatus("");
+        el.passwordAddBtn.disabled = true;
+        try {
+          const resp = await apiFetch("/api/passwords", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: pw }),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          el.passwordInput.value = "";
+          await fetchPasswords();
+          setModalStatus("Password saved.", "ok");
+        } catch (err) {
+          setModalStatus("Failed to add password: " + err.message, "err");
+        } finally {
+          el.passwordAddBtn.disabled = false;
+        }
+      }
+
+      async function deletePassword(id) {
+        setModalStatus("");
+        try {
+          const resp = await apiFetch("/api/passwords/" + encodeURIComponent(id), {
+            method: "DELETE",
+          });
+          if (!resp.ok) {
+            throw new Error("HTTP " + resp.status);
+          }
+          await fetchPasswords();
+          setModalStatus("Password removed.", "ok");
+        } catch (err) {
+          setModalStatus("Failed to delete password: " + err.message, "err");
+        }
+      }
+
+      async function reloadPlugins() {
+        setModalStatus("");
+        el.pluginsReloadBtn.disabled = true;
+        try {
+          const resp = await apiFetch("/api/plugins/reload", { method: "POST" });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const data = await resp.json();
+          renderPluginsList(data.plugins || []);
+          setModalStatus("Reloaded " + (data.reloaded ?? 0) + " plugin(s).", "ok");
+        } catch (err) {
+          setModalStatus("Plugin reload failed: " + err.message, "err");
+        } finally {
+          el.pluginsReloadBtn.disabled = false;
+        }
+      }
+
+      el.tabGrabber.addEventListener("click", () => setTab("grabber"));
+      el.tabDownloads.addEventListener("click", () => setTab("downloads"));
+      el.probeBtn.addEventListener("click", probeFromInput);
+      el.importContainerBtn.addEventListener("click", () => el.containerFileInput.click());
+      el.containerFileInput.addEventListener("change", (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) {
+          importContainerFile(file);
+        }
+        el.containerFileInput.value = "";
+      });
+      el.startAllBtn.addEventListener("click", startAllGrabbed);
+      el.errorDismissBtn.addEventListener("click", clearError);
+      el.urlInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          probeFromInput();
+        }
+      });
+
+      el.settingsOpenBtn.addEventListener("click", openSettingsModal);
+      el.modalTabGeneral.addEventListener("click", () => setModalTab("general"));
+      el.modalTabRules.addEventListener("click", () => setModalTab("rules"));
+      el.modalTabHooks.addEventListener("click", () => setModalTab("hooks"));
+      el.ruleTestBtn.addEventListener("click", runRuleTest);
+      el.ruleSaveBtn.addEventListener("click", saveRule);
+      el.ruleResetBtn.addEventListener("click", resetRuleForm);
+      el.rulesExportBtn.addEventListener("click", exportRulesJson);
+      el.rulesImportBtn.addEventListener("click", () => el.rulesFileInput.click());
+      el.rulesFileInput.addEventListener("change", (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) importRulesJsonFile(file);
+        el.rulesFileInput.value = "";
+      });
+      el.hookAddBtn.addEventListener("click", addHook);
+      el.settingsCloseBtn.addEventListener("click", closeSettingsModal);
+      el.settingsCancelBtn.addEventListener("click", closeSettingsModal);
+      el.settingsSaveBtn.addEventListener("click", saveSettings);
+      el.setRdClearBtn.addEventListener("click", () => clearDebridKey("real_debrid_key"));
+      el.setTbClearBtn.addEventListener("click", () => clearDebridKey("torbox_key"));
+      el.setAdClearBtn.addEventListener("click", () => clearDebridKey("alldebrid_key"));
+      el.cookiesFileBtn.addEventListener("click", () => el.cookiesFileInput.click());
+      el.cookiesFileInput.addEventListener("change", (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          el.cookiesTextarea.value = typeof reader.result === "string" ? reader.result : "";
+          setModalStatus("Loaded " + file.name + ". Click Import Cookies to save.");
+        };
+        reader.readAsText(file);
+        el.cookiesFileInput.value = "";
+      });
+      el.cookiesImportBtn.addEventListener("click", importCookiesText);
+      el.cookiesClearBtn.addEventListener("click", clearCookieJar);
+      el.passwordAddBtn.addEventListener("click", addPassword);
+      el.passwordInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addPassword();
+        }
+      });
+      el.pluginsReloadBtn.addEventListener("click", reloadPlugins);
+      el.toolsRefreshBtn.addEventListener("click", () => {
+        fetchTools()
+          .then(() => setModalStatus("External tools refreshed.", "ok"))
+          .catch((err) => setModalStatus("Tool check failed: " + err.message, "err"));
+      });
+      el.settingsModal.addEventListener("click", (e) => {
+        if (e.target === el.settingsModal) {
+          closeSettingsModal();
+        }
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && !el.settingsModal.classList.contains("hidden")) {
+          closeSettingsModal();
+        }
+      });
+
+      if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+        fetchPackages();
+        connectWebSocket();
+      }
+    })();
+  </script>
+</body>
+</html>

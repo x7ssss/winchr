@@ -1,0 +1,28 @@
+# Build artifacts
+/target/
+target/
+**/*.rs.bk
+
+# Runtime databases, session tokens & logs
+*.db
+*.db-wal
+*.db-shm
+session.token
+*.log
+
+# Environment & secrets
+.env
+.env.*
+
+# Screenshots & temporary QA/test files
+*.png
+!src-tauri/icons/*.png
+*.tmp
+*.bak
+qa-*
+qa_*
+test-downloads/
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db

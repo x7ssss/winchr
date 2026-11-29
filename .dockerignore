@@ -1,0 +1,8 @@
+target
+**/target
+src-tauri/gen
+.git
+*.db
+*.db-wal
+*.db-shm
+*.log
