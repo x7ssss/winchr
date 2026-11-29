@@ -29,51 +29,41 @@ pub(crate) enum ExternalToolKind {
 pub(crate) struct ToolSearchEnv {
     pub path_var: Option<OsString>,
     pub winchr_looker_path: Option<String>,
+    #[cfg(any(windows, test))]
     pub local_app_data: Option<String>,
+    #[cfg(any(windows, test))]
     pub user_profile: Option<String>,
     pub include_windows_fallbacks: bool,
 }
 
+fn read_nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 impl ToolSearchEnv {
     pub(crate) fn from_process() -> Self {
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                #[cfg(windows)]
-                {
-                    dirs_next::data_local_dir().map(|p| p.to_string_lossy().into_owned())
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
-            });
-        let user_profile = std::env::var("USERPROFILE")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                #[cfg(windows)]
-                {
-                    dirs_next::home_dir().map(|p| p.to_string_lossy().into_owned())
-                }
-                #[cfg(not(windows))]
-                {
-                    None
-                }
-            });
-        let winchr_looker_path = std::env::var("WINCHR_LOOKER_PATH")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        #[cfg(windows)]
+        let (local_app_data, user_profile) = (
+            read_nonempty_env("LOCALAPPDATA")
+                .or_else(|| dirs_next::data_local_dir().map(|p| p.to_string_lossy().into_owned())),
+            read_nonempty_env("USERPROFILE")
+                .or_else(|| dirs_next::home_dir().map(|p| p.to_string_lossy().into_owned())),
+        );
 
         Self {
             path_var: std::env::var_os("PATH"),
-            winchr_looker_path,
+            winchr_looker_path: read_nonempty_env("WINCHR_LOOKER_PATH"),
+            #[cfg(windows)]
             local_app_data,
+            #[cfg(windows)]
             user_profile,
+            #[cfg(all(not(windows), test))]
+            local_app_data: None,
+            #[cfg(all(not(windows), test))]
+            user_profile: None,
             include_windows_fallbacks: cfg!(windows),
         }
     }
@@ -245,19 +235,17 @@ pub(crate) fn resolve_tool_candidates_with_env(
     }
 
     // 2. Windows default install fallbacks when not found (or for additional candidates).
+    #[cfg(any(windows, test))]
     if env.include_windows_fallbacks {
-        #[cfg(any(windows, test))]
-        {
-            for path in windows_fallback_paths(
-                kind,
-                env.local_app_data.as_deref(),
-                env.user_profile.as_deref(),
-            ) {
-                if path.is_file() {
-                    let s = path.to_string_lossy().into_owned();
-                    if seen.insert(s.to_ascii_lowercase()) {
-                        resolved.push(s);
-                    }
+        for path in windows_fallback_paths(
+            kind,
+            env.local_app_data.as_deref(),
+            env.user_profile.as_deref(),
+        ) {
+            if path.is_file() {
+                let s = path.to_string_lossy().into_owned();
+                if seen.insert(s.to_ascii_lowercase()) {
+                    resolved.push(s);
                 }
             }
         }
