@@ -8,8 +8,10 @@ pub mod torbox;
 use std::collections::HashSet;
 
 use async_trait::async_trait;
+use url::Url;
 
-use crate::error::CoreResult;
+use crate::error::{CoreError, CoreResult};
+pub use crate::models::{DebridTorrentJob, DebridTorrentStatus, ResolvedTorrentFile};
 
 pub use alldebrid::AllDebridProvider;
 pub use debrid_link::DebridLinkProvider;
@@ -90,6 +92,63 @@ pub trait DebridProvider: Send + Sync {
     async fn refresh_hosts(&self) -> CoreResult<()>;
     fn supports_host(&self, host: &str) -> bool;
     async fn unrestrict(&self, url: &str) -> CoreResult<UnrestrictedLink>;
+
+    fn supports_torrents(&self) -> bool {
+        false
+    }
+
+    async fn submit_magnet(&self, _magnet: &str) -> CoreResult<DebridTorrentJob> {
+        Err(CoreError::InvalidState(format!(
+            "{} does not support magnet resolution",
+            self.name()
+        )))
+    }
+
+    async fn submit_torrent_bytes(
+        &self,
+        _bytes: &[u8],
+        _filename: &str,
+    ) -> CoreResult<DebridTorrentJob> {
+        Err(CoreError::InvalidState(format!(
+            "{} does not support .torrent resolution",
+            self.name()
+        )))
+    }
+
+    async fn poll_torrent(&self, _job_id: &str) -> CoreResult<DebridTorrentStatus> {
+        Err(CoreError::InvalidState(format!(
+            "{} does not support torrent polling",
+            self.name()
+        )))
+    }
+}
+
+pub fn is_magnet_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < 8 || !trimmed[..7].eq_ignore_ascii_case("magnet:") {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "magnet"
+        && parsed.query_pairs().any(|(k, v)| {
+            let lower = k.to_ascii_lowercase();
+            (lower == "xt" || lower.starts_with("xt.")) && !v.trim().is_empty()
+        })
+}
+
+pub fn extract_magnet_name(magnet: &str) -> Option<String> {
+    let parsed = Url::parse(magnet.trim()).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        if k == "dn" {
+            let clean = v.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn host_matches(host: &str, supported_domains: &HashSet<String>) -> bool {

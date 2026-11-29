@@ -100,6 +100,9 @@ fn main() {
 
     let engine =
         Arc::new(CoreEngine::new(CoreConfig::default()).expect("failed to initialize winchr-core"));
+    if let Err(err) = engine.install_starter_plugins() {
+        warn!("failed installing starter plugins: {err}");
+    }
 
     let bound = runtime
         .block_on(winchr_server::bind(
@@ -369,7 +372,10 @@ pub(crate) fn extract_http_urls(text: &str) -> Vec<String> {
             continue;
         }
         if let Ok(parsed) = Url::parse(trimmed) {
-            if parsed.scheme() == "http" || parsed.scheme() == "https" {
+            let is_supported = parsed.scheme() == "http"
+                || parsed.scheme() == "https"
+                || winchr_core::is_magnet_url(trimmed);
+            if is_supported {
                 let canonical = parsed.to_string();
                 if seen.insert(canonical.clone()) {
                     out.push(canonical);
@@ -395,6 +401,15 @@ mod tests {
                 "https://youtu.be/dQw4w9WgXcQ".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn extracts_magnet_links_alongside_http_urls() {
+        let sample = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Release\nhttps://example.org/file.bin\nmagnet:?dn=NoXtInvalid";
+        let urls = extract_http_urls(sample);
+        assert_eq!(urls.len(), 2);
+        assert!(urls[0].starts_with("magnet:?xt=urn:btih:0123456789"));
+        assert_eq!(urls[1], "https://example.org/file.bin");
     }
 
     #[test]

@@ -113,7 +113,10 @@ async function testConnection() {
     });
 
     if (toolsResp.status === 401) {
-      setStatus("Online, but API token rejected (401)", "err");
+      setStatus(
+        cfg.apiToken ? "Online, but API token rejected (401)" : "Online, API token required (401)",
+        "err"
+      );
       return;
     }
     if (!toolsResp.ok) {

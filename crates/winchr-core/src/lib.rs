@@ -1,3 +1,4 @@
+pub mod checksum;
 pub mod containers;
 pub mod cookies;
 pub mod db;
@@ -14,12 +15,14 @@ pub mod mirrors;
 pub mod models;
 pub mod packagizer;
 pub mod plugins;
+pub mod proxy;
+pub mod tools;
 
 pub use containers::ContainerContents;
 pub use cookies::CookieJar;
 pub use db::Database;
 pub use debrid::{
-    debrid_display_name, normalize_debrid_id, AllDebridProvider, DebridLinkProvider,
+    debrid_display_name, is_magnet_url, normalize_debrid_id, AllDebridProvider, DebridLinkProvider,
     DebridProvider, OffcloudProvider, PremiumizeProvider, RealDebridProvider, TorBoxProvider,
     UnrestrictedLink, ALL_DEBRID_PROVIDERS,
 };
@@ -32,9 +35,10 @@ pub use hooks::{HookEntry, HookEvent, HookExecutionResult, HookInput, HookPayloa
 pub use http::{is_browser_tls_compiled, HttpClient, TlsProfile};
 pub use models::{
     ChunkRecord, CookieRecord, DebridAccountInput, DebridAccountRecord, DebridAccountView,
-    Download, DownloadPriority, DownloadStatus, MediaFormatOption, MirrorEntry, Package,
-    PackageWithDownloads, PasswordEntry, PluginInfo, ProbedUrl, ProgressEvent, SettingsUpdate,
-    SettingsView, StoredSettings, ToolsStatus,
+    DebridTorrentJob, DebridTorrentStatus, Download, DownloadPriority, DownloadStatus,
+    MediaFormatOption, MirrorEntry, Package, PackageWithDownloads, PasswordEntry, PluginInfo,
+    ProbedUrl, ProgressEvent, ResolvedTorrentFile, SettingsUpdate, SettingsView, StoredSettings,
+    ToolsStatus,
 };
 pub use packagizer::{
     PackagizerEvaluation, PackagizerRule, PackagizerRuleInput, RuleActions, RuleConditions,

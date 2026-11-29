@@ -71,6 +71,8 @@ impl Database {
                 priority TEXT NOT NULL DEFAULT 'normal',
                 disabled INTEGER NOT NULL DEFAULT 0,
                 mirror_urls_json TEXT,
+                source_url TEXT,
+                checksum_status TEXT,
                 FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
             );
 
@@ -216,8 +218,9 @@ impl Database {
                         id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled, mirror_urls_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                        auto_extract, priority, disabled, mirror_urls_json,
+                        source_url, checksum_status
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 )?;
 
                 for dl in &downloads {
@@ -263,6 +266,8 @@ impl Database {
                         dl.priority.as_str(),
                         i64::from(dl.disabled),
                         mirror_urls_json,
+                        dl.source_url,
+                        dl.checksum_status,
                     ])?;
                 }
             }
@@ -301,7 +306,8 @@ impl Database {
                 "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled, mirror_urls_json
+                        auto_extract, priority, disabled, mirror_urls_json,
+                        source_url, checksum_status
                  FROM downloads
                  ORDER BY created_at ASC",
             )?;
@@ -356,7 +362,8 @@ impl Database {
                 "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled, mirror_urls_json
+                        auto_extract, priority, disabled, mirror_urls_json,
+                        source_url, checksum_status
                  FROM downloads
                  WHERE package_id = ?1
                  ORDER BY created_at ASC",
@@ -394,7 +401,8 @@ impl Database {
                 "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled, mirror_urls_json
+                        auto_extract, priority, disabled, mirror_urls_json,
+                        source_url, checksum_status
                  FROM downloads
                  WHERE package_id = ?1
                  ORDER BY created_at ASC",
@@ -420,14 +428,14 @@ impl Database {
                             d.status, d.supports_range, d.error, d.created_at, d.headers_json,
                             d.is_media, d.media_formats_json, d.selected_format,
                             d.auto_extract, d.priority, d.disabled, d.mirror_urls_json,
-                            p.save_dir
+                            d.source_url, d.checksum_status, p.save_dir
                      FROM downloads d
                      JOIN packages p ON p.id = d.package_id
                      WHERE d.id = ?1",
                     params![download_id],
                     |row| {
                         let dl = row_to_download(row)?;
-                        let save_dir: String = row.get(18)?;
+                        let save_dir: String = row.get(20)?;
                         Ok((dl, save_dir))
                     },
                 )
@@ -618,6 +626,71 @@ impl Database {
                     new_total,
                     new_error,
                 ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_download_direct_url(
+        &self,
+        download_id: String,
+        new_url: String,
+        new_headers: Option<HashMap<String, String>>,
+    ) -> CoreResult<()> {
+        self.run_blocking(move |conn| {
+            let headers_json = new_headers
+                .as_ref()
+                .filter(|h| !h.is_empty())
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+            let affected = conn.execute(
+                "UPDATE downloads SET url = ?2, headers_json = ?3, error = NULL WHERE id = ?1",
+                params![download_id, new_url, headers_json],
+            )?;
+            if affected == 0 {
+                return Err(CoreError::NotFound(format!(
+                    "download {download_id} not found"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn update_download_checksum_status(
+        &self,
+        download_id: String,
+        checksum_status: Option<String>,
+        error: Option<Option<String>>,
+    ) -> CoreResult<()> {
+        self.run_blocking(move |conn| {
+            let affected = match error {
+                Some(err_val) => conn.execute(
+                    "UPDATE downloads SET checksum_status = ?2, error = ?3 WHERE id = ?1",
+                    params![download_id, checksum_status, err_val],
+                )?,
+                None => conn.execute(
+                    "UPDATE downloads SET checksum_status = ?2 WHERE id = ?1",
+                    params![download_id, checksum_status],
+                )?,
+            };
+            if affected == 0 {
+                return Err(CoreError::NotFound(format!(
+                    "download {download_id} not found"
+                )));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn clear_package_checksum_statuses(&self, package_id: String) -> CoreResult<()> {
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "UPDATE downloads SET checksum_status = NULL WHERE package_id = ?1",
+                params![package_id],
             )?;
             Ok(())
         })
@@ -848,6 +921,48 @@ impl Database {
                         params![trimmed],
                     )?;
                 }
+            }
+
+            if let Some(delete_archives_after_extract) = update.delete_archives_after_extract {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('delete_archives_after_extract', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![if delete_archives_after_extract {
+                        "true"
+                    } else {
+                        "false"
+                    }],
+                )?;
+            }
+
+            if let Some(proxy_list) = update.proxy_list {
+                let trimmed = proxy_list.trim();
+                crate::proxy::parse_proxy_list(trimmed)?;
+                if trimmed.is_empty() {
+                    tx.execute("DELETE FROM settings WHERE key = 'proxy_list'", [])?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES ('proxy_list', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![trimmed],
+                    )?;
+                }
+            }
+
+            if let Some(max_speed_kbps) = update.max_speed_kbps {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('max_speed_kbps', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![max_speed_kbps.to_string()],
+                )?;
+            }
+
+            if let Some(min_free_disk_mb) = update.min_free_disk_mb {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('min_free_disk_mb', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![min_free_disk_mb.to_string()],
+                )?;
             }
 
             if let Some(interval) = update.watch_interval_secs {
@@ -1505,7 +1620,8 @@ fn fetch_download_by_id(conn: &Connection, id: &str) -> CoreResult<Option<Downlo
             "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                     status, supports_range, error, created_at, headers_json,
                     is_media, media_formats_json, selected_format,
-                    auto_extract, priority, disabled, mirror_urls_json
+                    auto_extract, priority, disabled, mirror_urls_json,
+                    source_url, checksum_status
              FROM downloads WHERE id = ?1",
             params![id],
             row_to_download,
@@ -1544,7 +1660,8 @@ fn fetch_package_with_downloads(
         "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                 status, supports_range, error, created_at, headers_json,
                 is_media, media_formats_json, selected_format,
-                auto_extract, priority, disabled, mirror_urls_json
+                auto_extract, priority, disabled, mirror_urls_json,
+                source_url, checksum_status
          FROM downloads
          WHERE package_id = ?1
          ORDER BY created_at ASC",
@@ -1607,6 +1724,20 @@ fn read_stored_settings(conn: &Connection) -> CoreResult<StoredSettings> {
             }
             "debrid_no_free_fallback" => out.debrid_no_free_fallback = v == "true",
             "delete_after_extract" => out.delete_after_extract = v == "true",
+            "delete_archives_after_extract" => {
+                out.delete_archives_after_extract = v == "true";
+            }
+            "proxy_list" => out.proxy_list = v,
+            "max_speed_kbps" => {
+                if let Ok(kbps) = v.parse::<u64>() {
+                    out.max_speed_kbps = kbps;
+                }
+            }
+            "min_free_disk_mb" => {
+                if let Ok(mb) = v.parse::<u64>() {
+                    out.min_free_disk_mb = mb;
+                }
+            }
             "ytdlp_path" => out.ytdlp_path = Some(v),
             "ffmpeg_path" => out.ffmpeg_path = Some(v),
             "clipboard_watch" => out.clipboard_watch = v != "false",
@@ -1696,6 +1827,12 @@ fn ensure_downloads_headers_column(conn: &Connection) -> CoreResult<()> {
     }
     if !existing.contains("mirror_urls_json") {
         conn.execute("ALTER TABLE downloads ADD COLUMN mirror_urls_json TEXT", [])?;
+    }
+    if !existing.contains("source_url") {
+        conn.execute("ALTER TABLE downloads ADD COLUMN source_url TEXT", [])?;
+    }
+    if !existing.contains("checksum_status") {
+        conn.execute("ALTER TABLE downloads ADD COLUMN checksum_status TEXT", [])?;
     }
 
     // Backfill debrid_accounts from legacy settings keys if not yet migrated.
@@ -1799,6 +1936,8 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
     let mirrors: Vec<MirrorEntry> = mirror_urls_json
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    let source_url: Option<String> = row.get(18)?;
+    let checksum_status: Option<String> = row.get(19)?;
 
     let status = DownloadStatus::from_str(&status_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
@@ -1811,12 +1950,14 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
         id: row.get(0)?,
         package_id: row.get(1)?,
         url: row.get(2)?,
+        source_url,
         filename: row.get(3)?,
         total_bytes: total_i64.map(|v| v.max(0) as u64),
         downloaded_bytes: downloaded_i64.max(0) as u64,
         status,
         supports_range: supports_range_i64 != 0,
         error: row.get(8)?,
+        checksum_status,
         created_at: row.get(9)?,
         headers,
         is_media: is_media_i64 != 0,

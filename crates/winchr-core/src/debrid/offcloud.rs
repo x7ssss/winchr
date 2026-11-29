@@ -164,6 +164,7 @@ impl DebridProvider for OffcloudProvider {
             .http
             .get(parsed_url)
             .without_cookies()
+            .without_proxy()
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -238,6 +239,7 @@ impl DebridProvider for OffcloudProvider {
             .http
             .post(parsed_url)
             .without_cookies()
+            .without_proxy()
             .json_body(&serde_json::json!({ "url": url }))?
             .timeout(Duration::from_secs(20));
 

@@ -16,13 +16,14 @@ use tracing::{debug, info, warn};
 use url::Url;
 use uuid::Uuid;
 
+use crate::checksum;
 use crate::containers;
 use crate::cookies::{self, CookieJar};
 use crate::db::Database;
 use crate::debrid::{
-    debrid_display_name, parse_debrid_priority, AllDebridProvider, DebridLinkProvider,
-    DebridProvider, OffcloudProvider, PremiumizeProvider, RealDebridProvider, TorBoxProvider,
-    ALL_DEBRID_PROVIDERS,
+    debrid_display_name, is_magnet_url, parse_debrid_priority, AllDebridProvider,
+    DebridLinkProvider, DebridProvider, OffcloudProvider, PremiumizeProvider, RealDebridProvider,
+    TorBoxProvider, ALL_DEBRID_PROVIDERS,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::extractor;
@@ -35,12 +36,15 @@ use crate::http::{is_browser_tls_compiled, HttpClient};
 use crate::media;
 use crate::mirrors;
 use crate::models::{
-    ChunkRecord, DebridAccountInput, DebridAccountRecord, DebridAccountView, Download,
-    DownloadPriority, DownloadStatus, Package, PackageWithDownloads, PasswordEntry, PluginInfo,
-    ProgressEvent, SettingsUpdate, SettingsView, StoredSettings, ToolsStatus,
+    ChunkRecord, DebridAccountInput, DebridAccountRecord, DebridAccountView, DebridTorrentStatus,
+    Download, DownloadPriority, DownloadStatus, Package, PackageWithDownloads, PasswordEntry,
+    PluginInfo, ProbedUrl, ProgressEvent, ResolvedTorrentFile, SettingsUpdate, SettingsView,
+    StoredSettings, ToolsStatus,
 };
 use crate::packagizer::{self, PackagizerEvaluation, PackagizerRule, PackagizerRuleInput};
 use crate::plugins::PluginManager;
+use crate::proxy::ProxyPool;
+use crate::tools;
 
 const CANCEL_NONE: u8 = 0;
 const CANCEL_PAUSE: u8 = 1;
@@ -51,6 +55,106 @@ const SPEED_WINDOW_SECS: f64 = 2.0;
 const MAX_RATE_LIMIT_RETRIES: u32 = 8;
 const CHUNK_STAGGER_MIN_BYTES: i64 = 1_048_576;
 const CHUNK_STAGGER_STEP_MS: u64 = 200;
+const CHUNK_THROTTLE_SLICE_BYTES: usize = 16 * 1024;
+const MAX_EXPIRED_URL_REFRESHES: usize = 2;
+
+pub struct BandwidthLimiter {
+    rate_bps: AtomicU64,
+    notify: Notify,
+    bucket: Mutex<TokenBucketState>,
+}
+
+struct TokenBucketState {
+    available_bytes: f64,
+    last_refill: Instant,
+}
+
+impl BandwidthLimiter {
+    pub fn new(kbps: u64) -> Self {
+        let rate_bps = kbps.saturating_mul(1024);
+        Self {
+            rate_bps: AtomicU64::new(rate_bps),
+            notify: Notify::new(),
+            bucket: Mutex::new(TokenBucketState {
+                available_bytes: rate_bps as f64,
+                last_refill: Instant::now(),
+            }),
+        }
+    }
+
+    pub fn set_limit_kbps(&self, kbps: u64) {
+        self.rate_bps
+            .store(kbps.saturating_mul(1024), Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn limit_bps(&self) -> u64 {
+        self.rate_bps.load(Ordering::Acquire)
+    }
+
+    pub async fn consume(&self, bytes: usize, token: &CancellationToken) -> bool {
+        if bytes == 0 || token.is_cancelled() {
+            return !token.is_cancelled();
+        }
+        let rate = self.rate_bps.load(Ordering::Acquire);
+        if rate == 0 {
+            return true;
+        }
+
+        let wait_dur = {
+            let mut guard = self.bucket.lock().await;
+            let now = Instant::now();
+            let elapsed = now.duration_since(guard.last_refill).as_secs_f64();
+            guard.last_refill = now;
+            let max_burst = (rate as f64).max(64.0 * 1024.0);
+            guard.available_bytes = (guard.available_bytes + elapsed * rate as f64).min(max_burst);
+
+            let needed = bytes as f64;
+            if guard.available_bytes >= needed {
+                guard.available_bytes -= needed;
+                None
+            } else {
+                let deficit = needed - guard.available_bytes;
+                guard.available_bytes -= needed;
+                let secs = (deficit / rate as f64).clamp(0.001, 5.0);
+                Some(Duration::from_secs_f64(secs))
+            }
+        };
+
+        let Some(delay) = wait_dur else {
+            return true;
+        };
+
+        tokio::select! {
+            _ = token.cancelled() => false,
+            _ = self.notify.notified() => true,
+            _ = tokio::time::sleep(delay) => true,
+        }
+    }
+}
+
+pub fn available_disk_space_bytes(path: &Path) -> CoreResult<u64> {
+    let probe_path = path
+        .ancestors()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(fs2::available_space(probe_path)?)
+}
+
+pub fn check_disk_space_threshold(path: &Path, min_free_disk_mb: u64) -> CoreResult<()> {
+    if min_free_disk_mb == 0 {
+        return Ok(());
+    }
+    let min_bytes = min_free_disk_mb.saturating_mul(1024 * 1024);
+    let free_bytes = available_disk_space_bytes(path)?;
+    if free_bytes < min_bytes {
+        let free_mb = free_bytes / (1024 * 1024);
+        return Err(CoreError::InvalidState(format!(
+            "free disk space ({free_mb} MB) is below minimum threshold ({min_free_disk_mb} MB)"
+        )));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct CoreConfig {
@@ -116,6 +220,18 @@ impl Default for CoreConfig {
 struct HookCoordinator {
     lock: Mutex<()>,
     fired: Mutex<HashSet<(String, &'static str)>>,
+    pkg_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl HookCoordinator {
+    async fn package_lock(&self, package_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self.pkg_locks.lock().await;
+        Arc::clone(
+            guard
+                .entry(package_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
 }
 
 struct ActiveHandle {
@@ -153,6 +269,8 @@ pub struct CoreEngine {
     hook_coordinator: Arc<HookCoordinator>,
     clipboard_watch: Arc<AtomicBool>,
     enable_cnl: Arc<AtomicBool>,
+    bandwidth_limiter: Arc<BandwidthLimiter>,
+    min_free_disk_mb: Arc<AtomicU64>,
     folder_watch_cancel: CancellationToken,
     folder_watch_notify: Arc<Notify>,
     folder_watch_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -192,8 +310,13 @@ impl CoreEngine {
             .tcp_keepalive(Duration::from_secs(30))
             .build()?;
 
-        let http_client =
-            HttpClient::new(client, Arc::clone(&cookie_jar), stored_settings.tls_profile)?;
+        let proxy_pool = Arc::new(ProxyPool::new(&stored_settings.proxy_list)?);
+        let http_client = HttpClient::new_with_proxy(
+            client,
+            Arc::clone(&cookie_jar),
+            stored_settings.tls_profile,
+            proxy_pool,
+        )?;
         let accounts = db.list_debrid_accounts_sync()?;
         let providers = build_debrid_providers(&http_client, &stored_settings, &accounts);
         let plugin_manager = Arc::new(PluginManager::load_from_dir(
@@ -202,6 +325,8 @@ impl CoreEngine {
         )?);
         let clipboard_watch = Arc::new(AtomicBool::new(stored_settings.clipboard_watch));
         let enable_cnl = Arc::new(AtomicBool::new(stored_settings.enable_cnl));
+        let bandwidth_limiter = Arc::new(BandwidthLimiter::new(stored_settings.max_speed_kbps));
+        let min_free_disk_mb = Arc::new(AtomicU64::new(stored_settings.min_free_disk_mb));
         let (tx, _) = broadcast::channel(512);
 
         Ok(Self {
@@ -217,6 +342,8 @@ impl CoreEngine {
             hook_coordinator: Arc::new(HookCoordinator::default()),
             clipboard_watch,
             enable_cnl,
+            bandwidth_limiter,
+            min_free_disk_mb,
             folder_watch_cancel: CancellationToken::new(),
             folder_watch_notify: Arc::new(Notify::new()),
             folder_watch_handle: StdMutex::new(None),
@@ -296,11 +423,13 @@ impl CoreEngine {
         let (seven_zip, unrar) = extractor::detect_archive_tools();
         let media_tools =
             media::detect_media_tools(stored.ytdlp_path.as_deref(), stored.ffmpeg_path.as_deref());
+        let looker = tools::detect_looker_tool(None);
         Ok(ToolsStatus {
             seven_zip,
             unrar,
             ytdlp: media_tools.ytdlp,
             ffmpeg: media_tools.ffmpeg,
+            looker,
             browser_tls_compiled: is_browser_tls_compiled(),
         })
     }
@@ -311,6 +440,25 @@ impl CoreEngine {
 
     pub fn reload_plugins(&self) -> CoreResult<usize> {
         self.plugin_manager.reload()
+    }
+
+    pub fn install_starter_plugins(&self) -> CoreResult<usize> {
+        self.plugin_manager.install_starter_plugins()
+    }
+
+    pub async fn install_plugin_from_url(&self, url: &str) -> CoreResult<PluginInfo> {
+        self.plugin_manager.install_from_url(url).await
+    }
+
+    pub fn delete_plugin(&self, filename: &str) -> CoreResult<bool> {
+        self.plugin_manager.delete_plugin(filename)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_debrid_providers(&self, providers: Vec<Arc<dyn DebridProvider>>) {
+        if let Ok(mut guard) = self.debrid_providers.write() {
+            *guard = providers;
+        }
     }
 
     pub async fn list_passwords(&self) -> CoreResult<Vec<PasswordEntry>> {
@@ -355,6 +503,10 @@ impl CoreEngine {
             .store(stored.clipboard_watch, Ordering::Release);
         self.enable_cnl.store(stored.enable_cnl, Ordering::Release);
         self.http_client.set_profile(stored.tls_profile);
+        self.http_client.set_proxy_list(&stored.proxy_list)?;
+        self.bandwidth_limiter.set_limit_kbps(stored.max_speed_kbps);
+        self.min_free_disk_mb
+            .store(stored.min_free_disk_mb, Ordering::Release);
         let accounts = self.db.list_debrid_accounts().await?;
         self.refresh_debrid_providers(&stored, &accounts);
         self.folder_watch_notify.notify_one();
@@ -409,6 +561,7 @@ impl CoreEngine {
                 status: DownloadStatus::Removed,
                 error: None,
                 url: None,
+                checksum_status: None,
             });
         }
         Ok(merged)
@@ -532,6 +685,11 @@ impl CoreEngine {
         filename_hint: Option<&str>,
         auto_start: bool,
     ) -> CoreResult<PackageWithDownloads> {
+        if containers::is_torrent_payload(bytes, filename_hint) {
+            return self
+                .grab_torrent_bytes(bytes, filename_hint, None, None, auto_start, Vec::new())
+                .await;
+        }
         let parsed = containers::parse_container_bytes(
             self.http_client.standard_client(),
             bytes,
@@ -545,6 +703,50 @@ impl CoreEngine {
             auto_start,
             false,
             parsed.passwords,
+        )
+        .await
+    }
+
+    pub async fn grab_torrent_bytes(
+        &self,
+        bytes: &[u8],
+        filename_hint: Option<&str>,
+        package_name: Option<String>,
+        save_dir: Option<String>,
+        auto_start: bool,
+        explicit_passwords: Vec<String>,
+    ) -> CoreResult<PackageWithDownloads> {
+        if bytes.is_empty() {
+            return Err(CoreError::InvalidInput("torrent file is empty".to_string()));
+        }
+        let hint = filename_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("upload.torrent");
+        let (job_name, resolved_files) = self
+            .resolve_cloud_torrent_with_failover(CloudTorrentInput::TorrentBytes {
+                bytes,
+                filename: hint,
+            })
+            .await?;
+
+        let derived_name = package_name.or(job_name).or_else(|| {
+            Path::new(hint)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+        let probed = resolved_torrent_files_to_probed(resolved_files);
+        let stored_settings = self.db.get_stored_settings().await?;
+        self.stage_probed_urls(
+            probed,
+            &stored_settings,
+            derived_name,
+            save_dir,
+            auto_start,
+            explicit_passwords,
         )
         .await
     }
@@ -583,6 +785,7 @@ impl CoreEngine {
             debrid_no_free_fallback: stored.debrid_no_free_fallback,
             cookies_count: self.cookie_jar.len(),
             delete_after_extract: stored.delete_after_extract,
+            delete_archives_after_extract: stored.delete_archives_after_extract,
             ytdlp_path: stored.ytdlp_path.clone(),
             ffmpeg_path: stored.ffmpeg_path.clone(),
             clipboard_watch: stored.clipboard_watch,
@@ -591,6 +794,9 @@ impl CoreEngine {
             browser_tls_compiled: is_browser_tls_compiled(),
             watch_dir: stored.watch_dir.clone(),
             watch_interval_secs: stored.watch_interval_secs,
+            proxy_list: stored.proxy_list.clone(),
+            max_speed_kbps: stored.max_speed_kbps,
+            min_free_disk_mb: stored.min_free_disk_mb,
         }
     }
 
@@ -667,20 +873,201 @@ impl CoreEngine {
             debrid_no_free_fallback: stored_settings.debrid_no_free_fallback,
         };
 
+        let mut magnet_urls = Vec::new();
+        let mut regular_urls = Vec::new();
+        for url in cleaned_urls {
+            if is_magnet_url(&url) {
+                magnet_urls.push(url);
+            } else {
+                regular_urls.push(url);
+            }
+        }
+
         let providers = self.snapshot_debrid_providers();
-        let probed = grabber::probe_urls_with_context(
-            &self.http_client,
-            &cleaned_urls,
-            Some(&self.cookie_jar),
-            &providers,
-            Some(&self.plugin_manager),
-            Some(&media_opts),
+        let mut probed = if regular_urls.is_empty() {
+            Vec::new()
+        } else {
+            grabber::probe_urls_with_context(
+                &self.http_client,
+                &regular_urls,
+                Some(&self.cookie_jar),
+                &providers,
+                Some(&self.plugin_manager),
+                Some(&media_opts),
+            )
+            .await
+        };
+
+        let mut resolved_pkg_name = package_name;
+        for magnet in magnet_urls {
+            let (job_name, resolved_files) = self
+                .resolve_cloud_torrent_with_failover(CloudTorrentInput::Magnet(&magnet))
+                .await?;
+            if resolved_pkg_name.is_none() {
+                resolved_pkg_name = job_name;
+            }
+            probed.extend(resolved_torrent_files_to_probed(resolved_files));
+        }
+
+        self.stage_probed_urls(
+            probed,
+            &stored_settings,
+            resolved_pkg_name,
+            save_dir,
+            auto_start,
+            explicit_passwords,
         )
-        .await;
+        .await
+    }
+
+    async fn resolve_cloud_torrent_with_failover(
+        &self,
+        input: CloudTorrentInput<'_>,
+    ) -> CoreResult<(Option<String>, Vec<ResolvedTorrentFile>)> {
+        let providers: Vec<Arc<dyn DebridProvider>> = self
+            .snapshot_debrid_providers()
+            .into_iter()
+            .filter(|p| p.supports_torrents())
+            .collect();
+        if providers.is_empty() {
+            return Err(CoreError::InvalidState(
+                "cannot resolve magnet/.torrent: no configured Debrid account supports cloud torrents"
+                    .to_string(),
+            ));
+        }
+
+        let mut errors = Vec::new();
+        for provider in providers {
+            let submit_res = match input {
+                CloudTorrentInput::Magnet(magnet) => provider.submit_magnet(magnet).await,
+                CloudTorrentInput::TorrentBytes { bytes, filename } => {
+                    provider.submit_torrent_bytes(bytes, filename).await
+                }
+            };
+            let job = match submit_res {
+                Ok(job) => job,
+                Err(err) => {
+                    errors.push(format!("{}: {err}", provider.name()));
+                    continue;
+                }
+            };
+
+            let progress_id = format!("cloud:{}:{}", provider.name(), job.job_id);
+            let _ = self.tx.send(ProgressEvent {
+                download_id: progress_id.clone(),
+                downloaded_bytes: 0,
+                total_bytes: Some(10_000),
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Queued,
+                error: None,
+                url: None,
+                checksum_status: None,
+            });
+
+            let mut consecutive_errors = 0u32;
+            let mut delay = Duration::from_millis(40);
+            for _attempt in 0..900 {
+                match provider.poll_torrent(&job.job_id).await {
+                    Ok(DebridTorrentStatus::Ready(files)) => {
+                        let _ = self.tx.send(ProgressEvent {
+                            download_id: progress_id.clone(),
+                            downloaded_bytes: 10_000,
+                            total_bytes: Some(10_000),
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Completed,
+                            error: None,
+                            url: None,
+                            checksum_status: None,
+                        });
+                        if files.is_empty() {
+                            errors.push(format!(
+                                "{}: cloud torrent completed with no downloadable files",
+                                provider.name()
+                            ));
+                            break;
+                        }
+                        return Ok((job.name, files));
+                    }
+                    Ok(DebridTorrentStatus::Queued) => {
+                        consecutive_errors = 0;
+                        let _ = self.tx.send(ProgressEvent {
+                            download_id: progress_id.clone(),
+                            downloaded_bytes: 0,
+                            total_bytes: Some(10_000),
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Queued,
+                            error: None,
+                            url: None,
+                            checksum_status: None,
+                        });
+                    }
+                    Ok(DebridTorrentStatus::Downloading(pct)) => {
+                        consecutive_errors = 0;
+                        let scaled = (pct.clamp(0.0, 100.0) * 100.0) as u64;
+                        let _ = self.tx.send(ProgressEvent {
+                            download_id: progress_id.clone(),
+                            downloaded_bytes: scaled,
+                            total_bytes: Some(10_000),
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::Downloading,
+                            error: None,
+                            url: None,
+                            checksum_status: None,
+                        });
+                    }
+                    Ok(DebridTorrentStatus::Failed(reason)) => {
+                        let _ = self.tx.send(ProgressEvent {
+                            download_id: progress_id.clone(),
+                            downloaded_bytes: 0,
+                            total_bytes: Some(10_000),
+                            speed_bps: 0,
+                            eta_secs: None,
+                            status: DownloadStatus::DebridFailed,
+                            error: Some(reason.clone()),
+                            url: None,
+                            checksum_status: None,
+                        });
+                        errors.push(format!("{}: {reason}", provider.name()));
+                        break;
+                    }
+                    Err(err) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 3 {
+                            errors.push(format!("{}: {err}", provider.name()));
+                            break;
+                        }
+                    }
+                }
+
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+        }
+
+        Err(CoreError::Protocol(format!(
+            "all Debrid providers failed to resolve cloud torrent: {}",
+            errors.join("; ")
+        )))
+    }
+
+    async fn stage_probed_urls(
+        &self,
+        probed: Vec<ProbedUrl>,
+        stored_settings: &StoredSettings,
+        package_name: Option<String>,
+        save_dir: Option<String>,
+        auto_start: bool,
+        explicit_passwords: Vec<String>,
+    ) -> CoreResult<PackageWithDownloads> {
         let mut probed = mirrors::collapse_probed_mirrors(probed);
 
         let default_dir = stored_settings
             .download_dir
+            .clone()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.config.default_save_dir.clone());
 
@@ -767,12 +1154,14 @@ impl CoreEngine {
                 id: Uuid::new_v4().to_string(),
                 package_id: package.id.clone(),
                 url: item.url,
+                source_url: item.source_url,
                 filename: item.filename,
                 total_bytes: item.total_bytes,
                 downloaded_bytes: 0,
                 status,
                 supports_range: item.supports_range,
                 error: item.error,
+                checksum_status: None,
                 created_at: now + idx as i64,
                 headers: item.headers,
                 is_media: item.is_media,
@@ -799,6 +1188,7 @@ impl CoreEngine {
                 status: dl.status,
                 error: dl.error.clone(),
                 url: None,
+                checksum_status: None,
             });
         }
 
@@ -980,6 +1370,37 @@ impl CoreEngine {
             download.error = None;
         }
 
+        let min_free_mb = self.min_free_disk_mb.load(Ordering::Acquire);
+        let disk_probe_path = self
+            .config
+            .incomplete_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(&save_dir));
+        if let Err(err) = check_disk_space_threshold(&disk_probe_path, min_free_mb) {
+            let warn_msg = format!("Paused: {err}");
+            self.db
+                .update_download_status(
+                    download.id.clone(),
+                    DownloadStatus::Paused,
+                    None,
+                    None,
+                    Some(Some(warn_msg.clone())),
+                )
+                .await?;
+            let _ = self.tx.send(ProgressEvent {
+                download_id: download.id.clone(),
+                downloaded_bytes: download.downloaded_bytes,
+                total_bytes: download.total_bytes,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Paused,
+                error: Some(warn_msg),
+                url: None,
+                checksum_status: None,
+            });
+            return Ok(());
+        }
+
         let mut active_guard = self.active.lock().await;
         if active_guard.contains_key(download_id) {
             return Ok(());
@@ -1001,6 +1422,11 @@ impl CoreEngine {
         );
         drop(active_guard);
 
+        let _ = self
+            .db
+            .clear_package_checksum_statuses(download.package_id.clone())
+            .await;
+
         self.db
             .update_download_status(
                 download.id.clone(),
@@ -1020,6 +1446,7 @@ impl CoreEngine {
             status: DownloadStatus::Queued,
             error: None,
             url: None,
+            checksum_status: None,
         });
 
         let db = self.db.clone();
@@ -1031,6 +1458,8 @@ impl CoreEngine {
         let plugin_manager = Arc::clone(&self.plugin_manager);
         let extracting_groups = Arc::clone(&self.extracting_groups);
         let hook_coordinator = Arc::clone(&self.hook_coordinator);
+        let bandwidth_limiter = Arc::clone(&self.bandwidth_limiter);
+        let min_free_disk_mb = Arc::clone(&self.min_free_disk_mb);
         let mut config = self.config.clone();
         if let Ok(stored) = self.db.get_stored_settings().await {
             if let Some(chunks) = stored.default_chunks {
@@ -1056,6 +1485,8 @@ impl CoreEngine {
                 cancel_reason,
                 extracting_groups,
                 hook_coordinator,
+                bandwidth_limiter,
+                min_free_disk_mb,
             )
             .await;
 
@@ -1111,6 +1542,7 @@ impl CoreEngine {
                 status: DownloadStatus::Paused,
                 error: None,
                 url: None,
+                checksum_status: None,
             });
         }
 
@@ -1149,6 +1581,7 @@ impl CoreEngine {
             status: DownloadStatus::Removed,
             error: None,
             url: None,
+            checksum_status: None,
         });
 
         Ok(())
@@ -1198,6 +1631,8 @@ async fn run_download_task(
     cancel_reason: Arc<AtomicU8>,
     extracting_groups: Arc<Mutex<HashSet<String>>>,
     hook_coordinator: Arc<HookCoordinator>,
+    bandwidth_limiter: Arc<BandwidthLimiter>,
+    min_free_disk_mb: Arc<AtomicU64>,
 ) {
     let download_id = download.id.clone();
 
@@ -1213,14 +1648,28 @@ async fn run_download_task(
         &tx,
         &token,
         &cancel_reason,
+        &bandwidth_limiter,
+        &min_free_disk_mb,
     )
     .await
     {
         Ok(true) => {
             let pkg_id = download.package_id.clone();
-            let extracted_ok =
-                maybe_trigger_extraction(download, save_dir, db.clone(), tx, extracting_groups)
-                    .await;
+            let extracted_ok = {
+                let pkg_lock = hook_coordinator.package_lock(&pkg_id).await;
+                let _pkg_guard = pkg_lock.lock().await;
+                maybe_verify_package_checksums(&pkg_id, &save_dir, &db, &tx).await;
+                let ext_ok = maybe_trigger_extraction(
+                    download,
+                    save_dir.clone(),
+                    db.clone(),
+                    tx.clone(),
+                    extracting_groups,
+                )
+                .await;
+                maybe_cleanup_verified_archives(&pkg_id, &save_dir, &db).await;
+                ext_ok
+            };
             maybe_fire_package_hooks(
                 &pkg_id,
                 &db,
@@ -1258,6 +1707,7 @@ async fn run_download_task(
                     status: DownloadStatus::Failed,
                     error: Some(err.to_string()),
                     url: None,
+                    checksum_status: None,
                 });
             }
         }
@@ -1277,6 +1727,8 @@ async fn execute_download(
     tx: &broadcast::Sender<ProgressEvent>,
     token: &CancellationToken,
     cancel_reason: &Arc<AtomicU8>,
+    bandwidth_limiter: &Arc<BandwidthLimiter>,
+    min_free_disk_mb: &Arc<AtomicU64>,
 ) -> CoreResult<bool> {
     if download.is_media {
         let stored = db.get_stored_settings().await.unwrap_or_default();
@@ -1303,6 +1755,7 @@ async fn execute_download(
             status: DownloadStatus::Downloading,
             error: None,
             url: None,
+            checksum_status: None,
         });
 
         let media_work_dir = match config.incomplete_dir.as_ref() {
@@ -1345,6 +1798,7 @@ async fn execute_download(
                     status: DownloadStatus::Paused,
                     error: None,
                     url: None,
+                    checksum_status: None,
                 });
             } else if media_work_dir != save_dir {
                 let _ = tokio::fs::remove_dir_all(&media_work_dir).await;
@@ -1385,8 +1839,117 @@ async fn execute_download(
             status: DownloadStatus::Completed,
             error: None,
             url: None,
+            checksum_status: None,
         });
         return Ok(true);
+    }
+
+    if let Ok(parsed_dl_url) = Url::parse(&download.url) {
+        if tools::is_mega_url(&parsed_dl_url) {
+            let looker_bin = tools::detect_looker_tool(None).ok_or_else(|| {
+                CoreError::Protocol(
+                    "looker CLI executable not found on PATH for MEGA.nz download".to_string(),
+                )
+            })?;
+
+            db.update_download_status(
+                download.id.clone(),
+                DownloadStatus::Downloading,
+                Some(download.downloaded_bytes),
+                None,
+                Some(None),
+            )
+            .await?;
+            let _ = tx.send(ProgressEvent {
+                download_id: download.id.clone(),
+                downloaded_bytes: download.downloaded_bytes,
+                total_bytes: download.total_bytes,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Downloading,
+                error: None,
+                url: None,
+                checksum_status: None,
+            });
+
+            let mega_work_dir = match config.incomplete_dir.as_ref() {
+                Some(inc) => {
+                    let d = inc.join(&download.package_id).join(&download.id);
+                    tokio::fs::create_dir_all(&d).await?;
+                    d
+                }
+                None => save_dir.to_path_buf(),
+            };
+
+            let (dl_bytes, tot_bytes, _done_path) =
+                tools::run_looker_download(download, &mega_work_dir, &looker_bin, tx, token)
+                    .await?;
+
+            if token.is_cancelled() {
+                let reason = cancel_reason.load(Ordering::Acquire);
+                if reason != CANCEL_REMOVE {
+                    db.update_download_status(
+                        download.id.clone(),
+                        DownloadStatus::Paused,
+                        Some(dl_bytes),
+                        Some(tot_bytes),
+                        None,
+                    )
+                    .await?;
+                    let _ = tx.send(ProgressEvent {
+                        download_id: download.id.clone(),
+                        downloaded_bytes: dl_bytes,
+                        total_bytes: tot_bytes,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        status: DownloadStatus::Paused,
+                        error: None,
+                        url: None,
+                        checksum_status: None,
+                    });
+                } else if mega_work_dir != save_dir {
+                    let _ = tokio::fs::remove_dir_all(&mega_work_dir).await;
+                }
+                return Ok(false);
+            }
+
+            if mega_work_dir != save_dir {
+                tokio::fs::create_dir_all(save_dir).await?;
+                let mut entries = tokio::fs::read_dir(&mega_work_dir).await?;
+                while let Some(entry) = entries.next_entry().await? {
+                    if entry.metadata().await.map(|m| m.is_file()).unwrap_or(false) {
+                        let dst = save_dir.join(entry.file_name());
+                        promote_file_atomically(&entry.path(), &dst).await?;
+                    }
+                }
+                let _ = tokio::fs::remove_dir_all(&mega_work_dir).await;
+                if let Some(pkg_inc_dir) = mega_work_dir.parent() {
+                    let _ = tokio::fs::remove_dir(pkg_inc_dir).await;
+                }
+            }
+
+            let resolved_total = tot_bytes.or(Some(dl_bytes));
+            db.update_download_status(
+                download.id.clone(),
+                DownloadStatus::Completed,
+                Some(dl_bytes),
+                Some(resolved_total),
+                Some(None),
+            )
+            .await?;
+            let _ = tx.send(ProgressEvent {
+                download_id: download.id.clone(),
+                downloaded_bytes: dl_bytes,
+                total_bytes: resolved_total,
+                speed_bps: 0,
+                eta_secs: Some(0),
+                status: DownloadStatus::Completed,
+                error: None,
+                url: None,
+                checksum_status: None,
+            });
+            return Ok(true);
+        }
     }
 
     let mut current_download = download.clone();
@@ -1399,6 +1962,7 @@ async fn execute_download(
             .unwrap_or(0);
         tried_mirrors.insert(initial_idx);
     }
+    let mut url_refresh_attempts = 0usize;
 
     loop {
         match execute_download_with_range_fallback(
@@ -1410,20 +1974,23 @@ async fn execute_download(
             tx,
             token,
             cancel_reason,
+            bandwidth_limiter,
+            min_free_disk_mb,
         )
         .await
         {
             Ok(done) => return Ok(done),
-            Err(err) => {
-                if token.is_cancelled()
-                    || !is_mirror_failover_eligible(&err)
-                    || current_download.mirrors.len() < 2
-                {
-                    return Err(err);
-                }
-
-                let mut rotated = false;
-                let mirror_count = current_download.mirrors.len();
+            Err(CoreError::UrlExpired(exp_err))
+                if !token.is_cancelled()
+                    && current_download.source_url.is_some()
+                    && url_refresh_attempts < MAX_EXPIRED_URL_REFRESHES =>
+            {
+                url_refresh_attempts += 1;
+                let source_url = current_download.source_url.clone().unwrap_or_default();
+                info!(
+                    "direct URL expired for {} ({exp_err}); refreshing via source_url {}",
+                    current_download.id, source_url
+                );
                 let providers = debrid_providers
                     .read()
                     .map(|g| g.clone())
@@ -1435,80 +2002,189 @@ async fn execute_download(
                     ffmpeg_path: stored.ffmpeg_path,
                     debrid_no_free_fallback: stored.debrid_no_free_fallback,
                 };
+                let refreshed = grabber::probe_url_expanding_with_context(
+                    http_client,
+                    &source_url,
+                    Some(cookie_jar),
+                    &providers,
+                    Some(plugin_manager),
+                    Some(&media_opts),
+                )
+                .await;
+                let maybe_match = refreshed
+                    .iter()
+                    .find(|p| p.online && p.filename == current_download.filename)
+                    .cloned()
+                    .or_else(|| refreshed.into_iter().find(|p| p.online));
 
-                for idx in 0..mirror_count {
-                    if !tried_mirrors.insert(idx) {
-                        continue;
-                    }
-                    if token.is_cancelled() {
-                        return Ok(false);
-                    }
-                    let backup_url = current_download.mirrors[idx].url.clone();
-                    info!(
-                        "mirror failed for {} ({err}); probing backup mirror {} ({})",
-                        current_download.id, idx, backup_url
-                    );
-                    let mut probed_items = grabber::probe_url_expanding_with_context(
-                        http_client,
-                        &backup_url,
-                        Some(cookie_jar),
-                        &providers,
-                        Some(plugin_manager),
-                        Some(&media_opts),
-                    )
-                    .await;
-                    let Some(probed) = probed_items.pop().filter(|p| p.online) else {
-                        warn!(
-                            "backup mirror {backup_url} for {} is offline",
-                            current_download.id
-                        );
-                        continue;
-                    };
-
-                    for (m_idx, m) in current_download.mirrors.iter_mut().enumerate() {
-                        m.active = m_idx == idx;
-                    }
-                    current_download.mirrors[idx].resolved_url = Some(probed.url.clone());
-                    current_download.mirrors[idx].online = true;
-                    current_download.mirrors[idx].error = None;
+                if let Some(probed) = maybe_match {
                     current_download.url = probed.url.clone();
-                    current_download.total_bytes = probed.total_bytes;
-                    current_download.supports_range = probed.supports_range;
                     current_download.headers = probed.headers.clone();
-                    current_download.downloaded_bytes = 0;
-                    current_download.error = None;
-
-                    db.rotate_download_mirror(
+                    db.update_download_direct_url(
                         current_download.id.clone(),
                         current_download.url.clone(),
-                        current_download.total_bytes,
-                        current_download.supports_range,
                         current_download.headers.clone(),
-                        current_download.mirrors.clone(),
                     )
                     .await?;
-
                     let _ = tx.send(ProgressEvent {
                         download_id: current_download.id.clone(),
-                        downloaded_bytes: 0,
+                        downloaded_bytes: current_download.downloaded_bytes,
                         total_bytes: current_download.total_bytes,
                         speed_bps: 0,
                         eta_secs: None,
                         status: DownloadStatus::Downloading,
                         error: None,
                         url: Some(current_download.url.clone()),
+                        checksum_status: None,
                     });
-
-                    rotated = true;
-                    break;
+                    continue;
                 }
 
-                if !rotated {
+                if current_download.mirrors.len() < 2 {
+                    return Err(CoreError::UrlExpired(exp_err));
+                }
+                let err = CoreError::UrlExpired(exp_err);
+                if !rotate_backup_mirror(
+                    &mut current_download,
+                    &mut tried_mirrors,
+                    db,
+                    http_client,
+                    cookie_jar,
+                    debrid_providers,
+                    plugin_manager,
+                    tx,
+                    token,
+                    &err,
+                )
+                .await?
+                {
                     return Err(err);
                 }
             }
+            Err(err) => {
+                if token.is_cancelled()
+                    || !is_mirror_failover_eligible(&err)
+                    || current_download.mirrors.len() < 2
+                {
+                    return Err(err);
+                }
+
+                if !rotate_backup_mirror(
+                    &mut current_download,
+                    &mut tried_mirrors,
+                    db,
+                    http_client,
+                    cookie_jar,
+                    debrid_providers,
+                    plugin_manager,
+                    tx,
+                    token,
+                    &err,
+                )
+                .await?
+                {
+                    return Err(err);
+                }
+                url_refresh_attempts = 0;
+            }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rotate_backup_mirror(
+    current_download: &mut Download,
+    tried_mirrors: &mut HashSet<usize>,
+    db: &Database,
+    http_client: &HttpClient,
+    cookie_jar: &Arc<CookieJar>,
+    debrid_providers: &Arc<RwLock<Vec<Arc<dyn DebridProvider>>>>,
+    plugin_manager: &Arc<PluginManager>,
+    tx: &broadcast::Sender<ProgressEvent>,
+    token: &CancellationToken,
+    err: &CoreError,
+) -> CoreResult<bool> {
+    let mirror_count = current_download.mirrors.len();
+    let providers = debrid_providers
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let stored = db.get_stored_settings().await.unwrap_or_default();
+    let media_opts = MediaProbeOptions {
+        force_media: false,
+        ytdlp_path: stored.ytdlp_path,
+        ffmpeg_path: stored.ffmpeg_path,
+        debrid_no_free_fallback: stored.debrid_no_free_fallback,
+    };
+
+    for idx in 0..mirror_count {
+        if !tried_mirrors.insert(idx) {
+            continue;
+        }
+        if token.is_cancelled() {
+            return Ok(false);
+        }
+        let backup_url = current_download.mirrors[idx].url.clone();
+        info!(
+            "mirror failed for {} ({err}); probing backup mirror {} ({})",
+            current_download.id, idx, backup_url
+        );
+        let mut probed_items = grabber::probe_url_expanding_with_context(
+            http_client,
+            &backup_url,
+            Some(cookie_jar),
+            &providers,
+            Some(plugin_manager),
+            Some(&media_opts),
+        )
+        .await;
+        let Some(probed) = probed_items.pop().filter(|p| p.online) else {
+            warn!(
+                "backup mirror {backup_url} for {} is offline",
+                current_download.id
+            );
+            continue;
+        };
+
+        for (m_idx, m) in current_download.mirrors.iter_mut().enumerate() {
+            m.active = m_idx == idx;
+        }
+        current_download.mirrors[idx].resolved_url = Some(probed.url.clone());
+        current_download.mirrors[idx].online = true;
+        current_download.mirrors[idx].error = None;
+        current_download.url = probed.url.clone();
+        current_download.total_bytes = probed.total_bytes;
+        current_download.supports_range = probed.supports_range;
+        current_download.headers = probed.headers.clone();
+        current_download.downloaded_bytes = 0;
+        current_download.error = None;
+
+        db.rotate_download_mirror(
+            current_download.id.clone(),
+            current_download.url.clone(),
+            current_download.total_bytes,
+            current_download.supports_range,
+            current_download.headers.clone(),
+            current_download.mirrors.clone(),
+        )
+        .await?;
+
+        let _ = tx.send(ProgressEvent {
+            download_id: current_download.id.clone(),
+            downloaded_bytes: 0,
+            total_bytes: current_download.total_bytes,
+            speed_bps: 0,
+            eta_secs: None,
+            status: DownloadStatus::Downloading,
+            error: None,
+            url: Some(current_download.url.clone()),
+            checksum_status: None,
+        });
+
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 fn is_mirror_failover_eligible(err: &CoreError) -> bool {
@@ -1516,7 +2192,8 @@ fn is_mirror_failover_eligible(err: &CoreError) -> bool {
         CoreError::Protocol(_)
         | CoreError::Http(_)
         | CoreError::Url(_)
-        | CoreError::InvalidState(_) => true,
+        | CoreError::InvalidState(_)
+        | CoreError::UrlExpired(_) => true,
         #[cfg(feature = "browser-tls")]
         CoreError::Wreq(_) => true,
         _ => false,
@@ -1533,6 +2210,8 @@ async fn execute_download_with_range_fallback(
     tx: &broadcast::Sender<ProgressEvent>,
     token: &CancellationToken,
     cancel_reason: &Arc<AtomicU8>,
+    bandwidth_limiter: &Arc<BandwidthLimiter>,
+    min_free_disk_mb: &Arc<AtomicU64>,
 ) -> CoreResult<bool> {
     match execute_download_once(
         current_download,
@@ -1543,6 +2222,8 @@ async fn execute_download_with_range_fallback(
         tx,
         token,
         cancel_reason,
+        bandwidth_limiter,
+        min_free_disk_mb,
     )
     .await
     {
@@ -1568,6 +2249,8 @@ async fn execute_download_with_range_fallback(
                 tx,
                 token,
                 cancel_reason,
+                bandwidth_limiter,
+                min_free_disk_mb,
             )
             .await
         }
@@ -1585,6 +2268,8 @@ async fn execute_download_once(
     tx: &broadcast::Sender<ProgressEvent>,
     token: &CancellationToken,
     cancel_reason: &Arc<AtomicU8>,
+    bandwidth_limiter: &Arc<BandwidthLimiter>,
+    min_free_disk_mb: &Arc<AtomicU64>,
 ) -> CoreResult<bool> {
     tokio::fs::create_dir_all(save_dir).await?;
     let work_dir = match config.incomplete_dir.as_ref() {
@@ -1623,6 +2308,7 @@ async fn execute_download_once(
             status: DownloadStatus::Completed,
             error: None,
             url: None,
+            checksum_status: None,
         });
         return Ok(true);
     }
@@ -1645,6 +2331,7 @@ async fn execute_download_once(
         status: DownloadStatus::Downloading,
         error: None,
         url: None,
+        checksum_status: None,
     });
 
     let live_chunks: Vec<LiveChunkState> = chunk_records
@@ -1681,6 +2368,7 @@ async fn execute_download_once(
         let done = Arc::clone(&chunk.done);
         let total_atomic = Arc::clone(&discovered_total);
         let chunk_token = chunk_group_token.clone();
+        let limiter_clone = Arc::clone(bandwidth_limiter);
         let supports_range = download.supports_range;
 
         join_set.spawn(async move {
@@ -1695,6 +2383,7 @@ async fn execute_download_once(
                 current_byte,
                 done,
                 total_atomic,
+                limiter_clone,
                 chunk_token,
             )
             .await
@@ -1709,6 +2398,7 @@ async fn execute_download_once(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut first_error: Option<CoreError> = None;
+    let mut low_disk_pause_msg: Option<String> = None;
 
     loop {
         if join_set.is_empty() {
@@ -1740,6 +2430,16 @@ async fn execute_download_once(
             }
             _ = ticker.tick() => {
                 tick_count += 1;
+                if tick_count == 1 || tick_count.is_multiple_of(2) {
+                    let threshold_mb = min_free_disk_mb.load(Ordering::Acquire);
+                    if let Err(err) = check_disk_space_threshold(&work_dir, threshold_mb) {
+                        let msg = format!("Paused automatically: {err}");
+                        warn!("disk space guard triggered for {}: {msg}", download.id);
+                        low_disk_pause_msg = Some(msg);
+                        chunk_group_token.cancel();
+                        break;
+                    }
+                }
                 let downloaded_bytes = compute_downloaded_bytes(&live_chunks);
                 let total_bytes = read_discovered_total(&discovered_total);
                 let now = Instant::now();
@@ -1764,6 +2464,7 @@ async fn execute_download_once(
                     status: DownloadStatus::Downloading,
                     error: None,
                     url: None,
+                    checksum_status: None,
                 });
 
                 if tick_count.is_multiple_of(config.persist_every_ticks.max(1)) {
@@ -1787,7 +2488,7 @@ async fn execute_download_once(
     // Drain any remaining chunk tasks after cancellation or error so all file handles flush and close.
     while let Some(res) = join_set.join_next().await {
         if let Ok(Err(err)) = res {
-            if first_error.is_none() && !token.is_cancelled() {
+            if first_error.is_none() && !token.is_cancelled() && low_disk_pause_msg.is_none() {
                 first_error = Some(err);
             }
         }
@@ -1797,6 +2498,36 @@ async fn execute_download_once(
         live_chunks.iter().map(LiveChunkState::snapshot).collect();
     let final_downloaded = compute_downloaded_bytes(&live_chunks);
     let final_total = read_discovered_total(&discovered_total);
+
+    if let Some(pause_msg) = low_disk_pause_msg {
+        db.update_download_progress_and_chunks(
+            download.id.clone(),
+            final_downloaded,
+            final_total,
+            final_snapshots,
+        )
+        .await?;
+        db.update_download_status(
+            download.id.clone(),
+            DownloadStatus::Paused,
+            Some(final_downloaded),
+            Some(final_total),
+            Some(Some(pause_msg.clone())),
+        )
+        .await?;
+        let _ = tx.send(ProgressEvent {
+            download_id: download.id.clone(),
+            downloaded_bytes: final_downloaded,
+            total_bytes: final_total,
+            speed_bps: 0,
+            eta_secs: None,
+            status: DownloadStatus::Paused,
+            error: Some(pause_msg),
+            url: None,
+            checksum_status: None,
+        });
+        return Ok(false);
+    }
 
     if token.is_cancelled() {
         let reason = cancel_reason.load(Ordering::Acquire);
@@ -1826,6 +2557,7 @@ async fn execute_download_once(
                 status: DownloadStatus::Paused,
                 error: None,
                 url: None,
+                checksum_status: None,
             });
         }
         return Ok(false);
@@ -1877,6 +2609,7 @@ async fn execute_download_once(
         status: DownloadStatus::Completed,
         error: None,
         url: None,
+        checksum_status: None,
     });
 
     Ok(true)
@@ -1970,6 +2703,7 @@ async fn maybe_trigger_extraction(
         status: DownloadStatus::Extracting,
         error: None,
         url: None,
+        checksum_status: None,
     });
 
     let mut explicit_passwords = db
@@ -1997,12 +2731,6 @@ async fn maybe_trigger_extraction(
         .map(|(d, _)| save_dir.join(&d.filename))
         .collect();
 
-    let delete_after_extract = db
-        .get_stored_settings()
-        .await
-        .map(|s| s.delete_after_extract)
-        .unwrap_or(false);
-
     let extract_res = extractor::extract_archive_with_parts(
         &primary_path,
         &ordered_parts,
@@ -2017,19 +2745,6 @@ async fn maybe_trigger_extraction(
         Ok(matched_password) => {
             if let Some(pw) = matched_password {
                 let _ = db.mark_password_used(pw, unix_timestamp_secs()).await;
-            }
-            if delete_after_extract {
-                for part in &group_downloads {
-                    let part_path = save_dir.join(&part.filename);
-                    if let Err(err) = tokio::fs::remove_file(&part_path).await {
-                        if err.kind() != std::io::ErrorKind::NotFound {
-                            warn!(
-                                "failed removing extracted archive part {}: {err}",
-                                part_path.display()
-                            );
-                        }
-                    }
-                }
             }
             let _ = db
                 .update_download_status(
@@ -2049,6 +2764,7 @@ async fn maybe_trigger_extraction(
                 status: DownloadStatus::Extracted,
                 error: None,
                 url: None,
+                checksum_status: None,
             });
             extracted_ok = true;
         }
@@ -2073,6 +2789,7 @@ async fn maybe_trigger_extraction(
                 status: DownloadStatus::ExtractFailed,
                 error: Some(msg),
                 url: None,
+                checksum_status: None,
             });
         }
     }
@@ -2080,6 +2797,159 @@ async fn maybe_trigger_extraction(
     let mut guard = extracting_groups.lock().await;
     guard.remove(&lock_key);
     extracted_ok
+}
+
+async fn maybe_cleanup_verified_archives(package_id: &str, save_dir: &Path, db: &Database) {
+    let stored = db.get_stored_settings().await.unwrap_or_default();
+    if !(stored.delete_archives_after_extract || stored.delete_after_extract) {
+        return;
+    }
+
+    let Ok(package_downloads) = db.list_downloads_in_package(package_id.to_string()).await else {
+        return;
+    };
+
+    let checksum_dls: Vec<&Download> = package_downloads
+        .iter()
+        .filter(|d| !d.disabled && checksum::is_checksum_file(&d.filename))
+        .collect();
+
+    if !checksum_dls.is_empty() {
+        let any_active = package_downloads.iter().any(|d| {
+            !d.disabled
+                && matches!(
+                    d.status,
+                    DownloadStatus::Queued
+                        | DownloadStatus::Downloading
+                        | DownloadStatus::Extracting
+                )
+        });
+        if any_active {
+            return;
+        }
+
+        let all_checksums_passed = checksum_dls.iter().all(|d| {
+            matches!(
+                d.status,
+                DownloadStatus::Completed | DownloadStatus::Extracted
+            ) && d
+                .checksum_status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("passed"))
+        });
+        if !all_checksums_passed {
+            warn!(
+                "keeping extracted archive parts for package {} because checksum verification failed or is incomplete",
+                package_id
+            );
+            return;
+        }
+    }
+
+    let mut by_group: HashMap<String, Vec<&Download>> = HashMap::new();
+    for dl in &package_downloads {
+        if let Some(info) = extractor::classify_archive(&dl.filename) {
+            by_group.entry(info.group_key).or_default().push(dl);
+        }
+    }
+
+    for (_group_key, parts) in by_group {
+        let primary_extracted = parts.iter().any(|d| {
+            d.auto_extract
+                && d.status == DownloadStatus::Extracted
+                && extractor::classify_archive(&d.filename)
+                    .map(|p| p.is_first_volume)
+                    .unwrap_or(false)
+        });
+        let all_parts_done = parts.iter().all(|d| {
+            matches!(
+                d.status,
+                DownloadStatus::Completed | DownloadStatus::Extracted
+            )
+        });
+        if primary_extracted && all_parts_done {
+            for part in parts {
+                let part_path = save_dir.join(&part.filename);
+                if let Err(err) = tokio::fs::remove_file(&part_path).await {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        warn!(
+                            "failed removing extracted archive part {}: {err}",
+                            part_path.display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn maybe_verify_package_checksums(
+    package_id: &str,
+    save_dir: &Path,
+    db: &Database,
+    tx: &broadcast::Sender<ProgressEvent>,
+) -> Option<checksum::PackageChecksumOutcome> {
+    let package_downloads = db
+        .list_downloads_in_package(package_id.to_string())
+        .await
+        .ok()?;
+    let unverified_checksum_present = package_downloads.iter().any(|d| {
+        !d.disabled
+            && checksum::is_checksum_file(&d.filename)
+            && matches!(
+                d.status,
+                DownloadStatus::Completed | DownloadStatus::Extracted
+            )
+            && d.checksum_status.is_none()
+    });
+    if !unverified_checksum_present {
+        return None;
+    }
+
+    let any_active_transfer = package_downloads.iter().any(|d| {
+        !d.disabled
+            && matches!(
+                d.status,
+                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Extracting
+            )
+    });
+    if any_active_transfer {
+        return None;
+    }
+
+    let outcome = checksum::verify_package_checksums(save_dir, &package_downloads).await;
+    if !outcome.has_checksum_files {
+        return Some(outcome);
+    }
+
+    for (dl_id, status_text) in &outcome.per_download_status {
+        let err_update = outcome
+            .per_download_error
+            .get(dl_id)
+            .map(|e| Some(e.clone()));
+        let _ = db
+            .update_download_checksum_status(
+                dl_id.clone(),
+                Some(status_text.clone()),
+                err_update.clone(),
+            )
+            .await;
+        if let Some(dl) = package_downloads.iter().find(|d| &d.id == dl_id) {
+            let _ = tx.send(ProgressEvent {
+                download_id: dl.id.clone(),
+                downloaded_bytes: dl.downloaded_bytes,
+                total_bytes: dl.total_bytes,
+                speed_bps: 0,
+                eta_secs: Some(0),
+                status: dl.status,
+                error: err_update.unwrap_or_else(|| dl.error.clone()),
+                url: None,
+                checksum_status: Some(status_text.clone()),
+            });
+        }
+    }
+
+    Some(outcome)
 }
 
 async fn maybe_fire_package_hooks(
@@ -2304,6 +3174,7 @@ async fn download_chunk(
     current_byte: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
     discovered_total: Arc<AtomicI64>,
+    bandwidth_limiter: Arc<BandwidthLimiter>,
     token: CancellationToken,
 ) -> CoreResult<()> {
     let mut pos = current_byte.load(Ordering::Acquire);
@@ -2365,6 +3236,13 @@ async fn download_chunk(
             continue;
         }
 
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(CoreError::UrlExpired(format!(
+                "HTTP {status} for chunk {}",
+                record.chunk_index
+            )));
+        }
+
         if !status.is_success() {
             return Err(CoreError::Protocol(format!(
                 "HTTP {status} for chunk {}",
@@ -2422,9 +3300,20 @@ async fn download_chunk(
                         };
 
                         if !slice.is_empty() {
-                            file.write_all(slice).await?;
-                            pos += slice.len() as u64;
-                            current_byte.store(pos, Ordering::Release);
+                            if bandwidth_limiter.limit_bps() > 0 {
+                                for piece in slice.chunks(CHUNK_THROTTLE_SLICE_BYTES) {
+                                    if !bandwidth_limiter.consume(piece.len(), &token).await {
+                                        break;
+                                    }
+                                    file.write_all(piece).await?;
+                                    pos += piece.len() as u64;
+                                    current_byte.store(pos, Ordering::Release);
+                                }
+                            } else {
+                                file.write_all(slice).await?;
+                                pos += slice.len() as u64;
+                                current_byte.store(pos, Ordering::Release);
+                            }
                         }
 
                         if let Some(end) = record.end_byte {
@@ -2631,7 +3520,6 @@ fn build_debrid_providers(
         }
     }
 
-    let std_client = http_client.standard_client();
     let mut providers: Vec<Arc<dyn DebridProvider>> = Vec::new();
     for provider_id in ordered_ids {
         let Some(key) = keys.get(provider_id) else {
@@ -2639,13 +3527,22 @@ fn build_debrid_providers(
         };
         match provider_id {
             "real_debrid" => {
-                providers.push(Arc::new(RealDebridProvider::new(std_client.clone(), key)));
+                providers.push(Arc::new(RealDebridProvider::new_with_http(
+                    http_client.clone(),
+                    key,
+                )));
             }
             "torbox" => {
-                providers.push(Arc::new(TorBoxProvider::new(std_client.clone(), key)));
+                providers.push(Arc::new(TorBoxProvider::new_with_http(
+                    http_client.clone(),
+                    key,
+                )));
             }
             "alldebrid" => {
-                providers.push(Arc::new(AllDebridProvider::new(std_client.clone(), key)));
+                providers.push(Arc::new(AllDebridProvider::new_with_http(
+                    http_client.clone(),
+                    key,
+                )));
             }
             "premiumize" => {
                 providers.push(Arc::new(PremiumizeProvider::new(http_client.clone(), key)));
@@ -2660,6 +3557,51 @@ fn build_debrid_providers(
         }
     }
     providers
+}
+
+enum CloudTorrentInput<'a> {
+    Magnet(&'a str),
+    TorrentBytes { bytes: &'a [u8], filename: &'a str },
+}
+
+fn resolved_torrent_files_to_probed(files: Vec<ResolvedTorrentFile>) -> Vec<ProbedUrl> {
+    files
+        .into_iter()
+        .map(|f| {
+            let fallback_name = Url::parse(&f.url)
+                .ok()
+                .and_then(|u| {
+                    u.path_segments()
+                        .and_then(|mut segs| segs.next_back())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "download.bin".to_string());
+            let filename = f
+                .filename
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or(fallback_name);
+            ProbedUrl {
+                url: f.url,
+                source_url: None,
+                filename,
+                total_bytes: f.size,
+                supports_range: true,
+                online: true,
+                error: None,
+                debrid_failed: false,
+                headers: None,
+                is_media: false,
+                media_formats: Vec::new(),
+                selected_format: None,
+                mirrors: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 fn mask_secret_hint(secret: &str) -> String {
@@ -2860,5 +3802,615 @@ mod tests {
             std::fs::read(save_dir.join(&finished.filename)).unwrap(),
             payload
         );
+    }
+
+    #[tokio::test]
+    async fn magnet_fails_without_debrid_and_resolves_with_failover_and_ws_events() {
+        use axum::extract::Path as AxumPath;
+        use axum::routing::{get as ax_get, post as ax_post};
+        use axum::Form;
+
+        let tmp = TempCoreDir(
+            std::env::temp_dir().join(format!("winchr-magnet-test-{}", Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&tmp.0).unwrap();
+
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: tmp.0.join("downloads"),
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        // 1. Clean error when no Debrid provider supports cloud torrents
+        let err = engine
+            .grab_urls(
+                vec!["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string()],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidState(_)));
+
+        // 2. Priority failover: dead mock fails -> working Real-Debrid mock polls Queued -> Downloading -> Ready
+        let poll_count = Arc::new(AtomicU64::new(0));
+        let poll_ref = Arc::clone(&poll_count);
+        let working_app = Router::new()
+            .route(
+                "/torrents/addMagnet",
+                ax_post(|| async { axum::Json(serde_json::json!({ "id": "JOB99" })) }),
+            )
+            .route(
+                "/torrents/selectFiles/{id}",
+                ax_post(|AxumPath(_): AxumPath<String>| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/torrents/info/{id}",
+                ax_get(move || {
+                    let count = poll_ref.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        if count == 0 {
+                            axum::Json(serde_json::json!({ "status": "queued" }))
+                        } else if count == 1 {
+                            axum::Json(serde_json::json!({
+                                "status": "downloading",
+                                "progress": 60.0
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "status": "downloaded",
+                                "progress": 100.0,
+                                "links": [
+                                    "https://real-debrid.com/d/F1",
+                                    "https://real-debrid.com/d/F2"
+                                ]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/unrestrict/link",
+                ax_post(|Form(params): Form<Vec<(String, String)>>| async move {
+                    let link = params
+                        .into_iter()
+                        .find(|(k, _)| k == "link")
+                        .map(|(_, v)| v)
+                        .unwrap_or_default();
+                    let name = if link.ends_with("F1") {
+                        "alpha.rar"
+                    } else {
+                        "alpha.r00"
+                    };
+                    axum::Json(serde_json::json!({
+                        "download": format!("https://cdn.rd.example/{name}"),
+                        "filename": name,
+                        "filesize": 1024
+                    }))
+                }),
+            );
+
+        let working_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let working_addr = working_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(working_listener, working_app).await.unwrap();
+        });
+
+        let fail_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = fail_listener.local_addr().unwrap();
+        drop(fail_listener);
+
+        let failing_provider = Arc::new(RealDebridProvider::with_base_url(
+            reqwest::Client::new(),
+            "dead",
+            format!("http://{fail_addr}"),
+        ));
+        let working_provider = Arc::new(RealDebridProvider::with_base_url(
+            reqwest::Client::new(),
+            "rd_ok",
+            format!("http://{working_addr}"),
+        ));
+        engine.set_test_debrid_providers(vec![failing_provider, working_provider]);
+
+        let mut rx = engine.subscribe();
+        let pkg = engine
+            .grab_urls(
+                vec![
+                    "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=AlphaPack"
+                        .to_string(),
+                ],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(pkg.package.name, "AlphaPack");
+        assert_eq!(pkg.downloads.len(), 2);
+        assert_eq!(pkg.downloads[0].status, DownloadStatus::Grabbed);
+        assert_eq!(pkg.downloads[0].filename, "alpha.rar");
+        assert_eq!(pkg.downloads[1].filename, "alpha.r00");
+
+        let mut saw_cloud_dl = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.download_id.starts_with("cloud:") && ev.status == DownloadStatus::Downloading {
+                saw_cloud_dl = true;
+            }
+        }
+        assert!(
+            saw_cloud_dl,
+            "expected cloud torrent ProgressEvent during polling"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_url_refresh_resumes_chunks_without_resetting_progress() {
+        use axum::routing::get as ax_get;
+
+        let payload: Vec<u8> = (0u8..=255).cycle().take(2048).collect();
+        let payload_v1 = payload.clone();
+        let payload_v2 = payload.clone();
+        let resolver_hits = Arc::new(AtomicU64::new(0));
+        let resolver_hits_ref = Arc::clone(&resolver_hits);
+        let (chunk0_tx, chunk0_rx) = tokio::sync::watch::channel(false);
+        let v2_ranges = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let v2_ranges_ref = Arc::clone(&v2_ranges);
+
+        let app = Router::new()
+            .route(
+                "/resolve",
+                ax_get(move || {
+                    let count = resolver_hits_ref.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        if count == 0 {
+                            axum::Json(serde_json::json!({ "next": "/cdn_v1" }))
+                        } else {
+                            axum::Json(serde_json::json!({ "next": "/cdn_v2" }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/cdn_v1",
+                any(move |method: Method, headers: HeaderMap| {
+                    let data = payload_v1.clone();
+                    let chunk0_tx = chunk0_tx.clone();
+                    let mut chunk0_rx = chunk0_rx.clone();
+                    async move {
+                        if method == Method::HEAD {
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_LENGTH, data.len())
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                            if !r.starts_with("bytes=0-") {
+                                let _ = chunk0_rx.wait_for(|&done| done).await;
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                return Response::builder()
+                                    .status(StatusCode::FORBIDDEN)
+                                    .body(Body::from("url expired"))
+                                    .unwrap();
+                            }
+                            let spec = r.trim_start_matches("bytes=");
+                            let (s_str, e_str) = spec.split_once('-').unwrap();
+                            let start: usize = s_str.parse().unwrap();
+                            let end: usize = e_str.parse().unwrap();
+                            let _ = chunk0_tx.send(true);
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end}/{}", data.len()),
+                                )
+                                .header(header::CONTENT_LENGTH, end - start + 1)
+                                .body(Body::from(data[start..=end].to_vec()))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/cdn_v2",
+                any(move |method: Method, headers: HeaderMap| {
+                    let data = payload_v2.clone();
+                    let log = Arc::clone(&v2_ranges_ref);
+                    async move {
+                        if method == Method::HEAD {
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_LENGTH, data.len())
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if let Some(r) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                            log.lock().unwrap().push(r.to_string());
+                            let spec = r.trim_start_matches("bytes=");
+                            let (s_str, e_str) = spec.split_once('-').unwrap();
+                            let start: usize = s_str.parse().unwrap();
+                            let end: usize = e_str.parse().unwrap();
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end}/{}", data.len()),
+                                )
+                                .header(header::CONTENT_LENGTH, end - start + 1)
+                                .body(Body::from(data[start..=end].to_vec()))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, data.len())
+                            .body(Body::from(data))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let tmp =
+            TempCoreDir(std::env::temp_dir().join(format!("winchr-refresh-{}", Uuid::new_v4())));
+        let plugins_dir = tmp.0.join("plugins");
+        let save_dir = tmp.0.join("downloads");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("expiry.lua"),
+            format!(
+                r#"
+return {{
+    name = "ExpiryMock",
+    domains = {{ "{}" }},
+    resolve = function(url)
+        local r = winchr.http_get("http://{addr}/resolve")
+        local parsed = winchr.json_decode(r.body)
+        return {{
+            url = "http://{addr}" .. parsed.next,
+            filename = "refreshed.bin"
+        }}
+    end
+}}
+"#,
+                addr.ip()
+            ),
+        )
+        .unwrap();
+
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: save_dir.clone(),
+            plugins_dir,
+            default_chunks: 2,
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        let pkg = engine
+            .grab_urls(vec![format!("http://{addr}/landing")], None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            pkg.downloads[0].source_url,
+            Some(format!("http://{addr}/landing"))
+        );
+        let dl_id = pkg.downloads[0].id.clone();
+
+        let mut rx = engine.subscribe();
+        engine.start_download(&dl_id).await.unwrap();
+
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for refreshed download"),
+                ev = rx.recv() => {
+                    if let Ok(ev) = ev {
+                        if ev.download_id == dl_id && ev.status == DownloadStatus::Completed {
+                            break;
+                        } else if ev.download_id == dl_id && ev.status == DownloadStatus::Failed {
+                            panic!("download failed instead of refreshing expired URL: {:?}", ev.error);
+                        }
+                    }
+                }
+            }
+        }
+
+        let pkgs = engine.list_packages().await.unwrap();
+        assert_eq!(pkgs[0].downloads[0].url, format!("http://{addr}/cdn_v2"));
+        assert_eq!(
+            std::fs::read(save_dir.join("refreshed.bin")).unwrap(),
+            payload
+        );
+        let ranges = v2_ranges.lock().unwrap();
+        assert!(
+            ranges.iter().all(|r| !r.starts_with("bytes=0-")),
+            "chunk 0 (0-1023) should NOT be re-downloaded after URL refresh: {ranges:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn speed_cap_token_bucket_and_disk_space_guard_work() {
+        let limiter = Arc::new(BandwidthLimiter::new(32)); // 32 KiB/s
+        let token = CancellationToken::new();
+
+        // Drain initial 1s burst (32 KiB)
+        assert!(limiter.consume(32 * 1024, &token).await);
+
+        let started = Instant::now();
+        assert!(limiter.consume(8 * 1024, &token).await);
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "expected token bucket throttling delay, got {:?}",
+            started.elapsed()
+        );
+
+        // Unlimited setting bypasses immediately
+        limiter.set_limit_kbps(0);
+        let unlim_started = Instant::now();
+        assert!(limiter.consume(1024 * 1024, &token).await);
+        assert!(unlim_started.elapsed() < Duration::from_millis(50));
+
+        // Disk-space guard pauses download when min_free_disk_mb exceeds actual filesystem free space
+        let tmp =
+            TempCoreDir(std::env::temp_dir().join(format!("winchr-diskguard-{}", Uuid::new_v4())));
+        std::fs::create_dir_all(&tmp.0).unwrap();
+
+        let app = Router::new().route(
+            "/file.bin",
+            any(|method: Method| async move {
+                if method == Method::HEAD {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, 512)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from(vec![b'x'; 512]))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: tmp.0.join("downloads"),
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        engine
+            .update_settings(SettingsUpdate {
+                min_free_disk_mb: Some(100_000_000),
+                ..SettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+
+        let pkg = engine
+            .grab_urls(vec![format!("http://{addr}/file.bin")], None, None, false)
+            .await
+            .unwrap();
+        let dl_id = pkg.downloads[0].id.clone();
+
+        let mut rx = engine.subscribe();
+        engine.start_download(&dl_id).await.unwrap();
+        let ev = rx.recv().await.unwrap();
+        assert_eq!(ev.download_id, dl_id);
+        assert_eq!(ev.status, DownloadStatus::Paused);
+        assert!(
+            ev.error
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("disk space"),
+            "expected disk space warning, got {:?}",
+            ev.error
+        );
+    }
+
+    #[tokio::test]
+    async fn safe_archive_cleanup_keeps_corrupt_checksum_and_cleans_verified_archives() {
+        let tmp = TempCoreDir(
+            std::env::temp_dir().join(format!("winchr-safe-cleanup-{}", Uuid::new_v4())),
+        );
+        let save_dir = tmp.0.join("downloads");
+        std::fs::create_dir_all(&save_dir).unwrap();
+
+        let part1 = b"AAA-";
+        let part2 = b"BBB";
+        let p1_path_bad = tmp.0.join("bad_p1");
+        std::fs::write(&p1_path_bad, part1).unwrap();
+        let real_sha1 = checksum::compute_file_digest(&p1_path_bad, checksum::ChecksumKind::Sha256)
+            .await
+            .unwrap();
+        let p2_path = tmp.0.join("good_p2");
+        std::fs::write(&p2_path, part2).unwrap();
+        let real_sha2 = checksum::compute_file_digest(&p2_path, checksum::ChecksumKind::Sha256)
+            .await
+            .unwrap();
+
+        let bad_manifest = format!(
+            "{}  bad.bin.001\n{}  bad.bin.002\n",
+            "0".repeat(64),
+            real_sha2
+        );
+        let good_manifest = format!("{real_sha1}  good.bin.001\n{real_sha2}  good.bin.002\n");
+
+        let app = Router::new()
+            .route(
+                "/bad.bin.001",
+                axum::routing::get(|| async { part1.as_slice() }),
+            )
+            .route(
+                "/bad.bin.002",
+                axum::routing::get(|| async { part2.as_slice() }),
+            )
+            .route(
+                "/bad.sha256",
+                axum::routing::get(move || {
+                    let s = bad_manifest.clone();
+                    async move { s }
+                }),
+            )
+            .route(
+                "/good.bin.001",
+                axum::routing::get(|| async { part1.as_slice() }),
+            )
+            .route(
+                "/good.bin.002",
+                axum::routing::get(|| async { part2.as_slice() }),
+            )
+            .route(
+                "/good.sha256",
+                axum::routing::get(move || {
+                    let s = good_manifest.clone();
+                    async move { s }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: save_dir.clone(),
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        engine
+            .update_settings(SettingsUpdate {
+                delete_archives_after_extract: Some(true),
+                ..SettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+
+        // 1. Failing checksum MUST prevent deleting bad.bin.001 / bad.bin.002 even after HJSplit extraction
+        let bad_pkg = engine
+            .grab_urls(
+                vec![
+                    format!("http://{addr}/bad.bin.001"),
+                    format!("http://{addr}/bad.bin.002"),
+                    format!("http://{addr}/bad.sha256"),
+                ],
+                Some("BadPkg".to_string()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let pkgs = engine.list_packages().await.unwrap();
+            let found = pkgs
+                .iter()
+                .find(|p| p.package.id == bad_pkg.package.id)
+                .unwrap();
+            let extracted_done = found
+                .downloads
+                .iter()
+                .find(|d| d.filename == "bad.bin.001")
+                .is_some_and(|d| d.status == DownloadStatus::Extracted);
+            let cs_recorded = found
+                .downloads
+                .iter()
+                .find(|d| d.filename == "bad.sha256")
+                .and_then(|d| d.checksum_status.as_deref())
+                .is_some();
+            if extracted_done && cs_recorded {
+                assert!(
+                    save_dir.join("bad.bin.001").exists(),
+                    "corrupted archive MUST NOT be deleted when checksum fails"
+                );
+                assert!(save_dir.join("bad.bin.002").exists());
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for bad checksum package"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 2. Passing checksum MUST allow deleting good.bin.001 / good.bin.002 after extraction
+        let good_pkg = engine
+            .grab_urls(
+                vec![
+                    format!("http://{addr}/good.bin.001"),
+                    format!("http://{addr}/good.bin.002"),
+                    format!("http://{addr}/good.sha256"),
+                ],
+                Some("GoodPkg".to_string()),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let pkgs = engine.list_packages().await.unwrap();
+            let found = pkgs
+                .iter()
+                .find(|p| p.package.id == good_pkg.package.id)
+                .unwrap();
+            let extracted_done = found
+                .downloads
+                .iter()
+                .find(|d| d.filename == "good.bin.001")
+                .is_some_and(|d| d.status == DownloadStatus::Extracted);
+            let cs_ok = found
+                .downloads
+                .iter()
+                .find(|d| d.filename == "good.sha256")
+                .and_then(|d| d.checksum_status.as_deref())
+                .is_some_and(|s| s.starts_with("passed"));
+            if extracted_done && cs_ok {
+                assert_eq!(
+                    std::fs::read(save_dir.join("good.bin")).unwrap(),
+                    b"AAA-BBB"
+                );
+                assert!(
+                    !save_dir.join("good.bin.001").exists(),
+                    "verified archive part .001 should be cleaned up"
+                );
+                assert!(!save_dir.join("good.bin.002").exists());
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline2,
+                "timed out waiting for good checksum package"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }

@@ -3,7 +3,7 @@
 # Before publishing to AUR, replace _repo and regenerate sha256sums via updpkgsums.
 
 pkgname=winchr-bin
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Native, auditable download manager written in Rust (headless CLI & desktop)"
 arch=('x86_64')
@@ -17,6 +17,7 @@ optdepends=(
   'unrar: multi-part RAR archive extraction'
   'yt-dlp: video and audio format resolution and downloading'
   'ffmpeg: media stream muxing via yt-dlp'
+  'looker: MEGA.nz link downloads via CLI delegation'
 )
 _repo="x7ssss/winchr"
 source=("winchr-cli-${pkgver}-linux-x64.tar.gz::https://github.com/${_repo}/releases/download/v${pkgver}/winchr-cli-${pkgver}-linux-x64.tar.gz")

@@ -16,6 +16,7 @@ use crate::http::{HttpClient, HttpRequestBuilder};
 use crate::media;
 use crate::models::ProbedUrl;
 use crate::plugins::PluginManager;
+use crate::tools;
 
 const MAX_CONCURRENT_PROBES: usize = 8;
 
@@ -313,6 +314,18 @@ pub async fn probe_url_expanding_with_context(
                 )];
             }
         }
+    }
+
+    // 2b. MEGA.nz CLI delegation (handled by looker CLI when started if no Debrid provider matched)
+    if tools::is_mega_url(&parsed) {
+        return vec![make_probed(
+            parsed.to_string(),
+            tools::mega_placeholder_filename(&parsed),
+            None,
+            false,
+            true,
+            None,
+        )];
     }
 
     // 3. Direct HTTP probe fallback

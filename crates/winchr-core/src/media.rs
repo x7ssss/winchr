@@ -517,6 +517,7 @@ pub async fn run_ytdlp_download(
                                 status: DownloadStatus::Downloading,
                                 error: None,
                                 url: None,
+                                checksum_status: None,
                             });
                         }
                     }

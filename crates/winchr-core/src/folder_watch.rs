@@ -150,7 +150,7 @@ fn is_supported_watch_file(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "dlc" | "metalink" | "meta4" | "crawljob" | "txt"
+        "dlc" | "metalink" | "meta4" | "torrent" | "crawljob" | "txt"
     )
 }
 
@@ -167,7 +167,7 @@ async fn ingest_watch_file(
         .unwrap_or_default();
 
     match ext.as_str() {
-        "dlc" | "metalink" | "meta4" => {
+        "dlc" | "metalink" | "meta4" | "torrent" => {
             let pkg = engine.grab_container(bytes, Some(file_name), false).await?;
             Ok(pkg.downloads.len())
         }
@@ -372,6 +372,13 @@ fn collect_http_urls_from_fragment(
         let token =
             raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']'));
         if token.is_empty() {
+            continue;
+        }
+        if crate::debrid::is_magnet_url(token) {
+            let s = token.to_string();
+            if seen.insert(s.clone()) {
+                out.push(s);
+            }
             continue;
         }
         if let Ok(parsed) = Url::parse(token) {
@@ -607,5 +614,91 @@ mod tests {
         );
         assert_eq!(watched.downloads.len(), 1);
         assert_eq!(watched.downloads[0].filename, "archive.rar");
+    }
+
+    #[tokio::test]
+    async fn scan_watch_dir_routes_torrent_files_and_handles_debrid_failure() {
+        use crate::debrid::RealDebridProvider;
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+        use axum::routing::{get as ax_get, post as ax_post, put as ax_put};
+        use axum::Form;
+
+        let tmp = TempWatchDir::new("torrent");
+        let watch_dir = tmp.0.join("watch");
+        let save_dir = tmp.0.join("downloads");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let engine = Arc::new(
+            CoreEngine::new(CoreConfig {
+                db_path: tmp.0.join("winchr.db"),
+                default_save_dir: save_dir,
+                ..CoreConfig::default()
+            })
+            .unwrap(),
+        );
+
+        let no_debrid_torrent = watch_dir.join("no_debrid.torrent");
+        std::fs::write(&no_debrid_torrent, b"d8:announce4:test4:infode").unwrap();
+        let report_fail = scan_watch_dir_once(&engine, &watch_dir).await.unwrap();
+        assert_eq!(report_fail.failed.len(), 1);
+        assert!(watch_dir.join("failed").join("no_debrid.torrent").exists());
+        assert!(watch_dir
+            .join("failed")
+            .join("no_debrid.torrent.error.log")
+            .exists());
+
+        let app = axum::Router::new()
+            .route(
+                "/torrents/addTorrent",
+                ax_put(|| async { axum::Json(serde_json::json!({ "id": "TOR1" })) }),
+            )
+            .route(
+                "/torrents/selectFiles/{id}",
+                ax_post(|AxumPath(_): AxumPath<String>| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/torrents/info/{id}",
+                ax_get(|| async {
+                    axum::Json(serde_json::json!({
+                        "status": "downloaded",
+                        "progress": 100.0,
+                        "links": ["https://real-debrid.com/d/WATCH1"]
+                    }))
+                }),
+            )
+            .route(
+                "/unrestrict/link",
+                ax_post(|Form(_): Form<Vec<(String, String)>>| async {
+                    axum::Json(serde_json::json!({
+                        "download": "https://cdn.rd.example/watched.iso",
+                        "filename": "watched.iso",
+                        "filesize": 8192
+                    }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        engine.set_test_debrid_providers(vec![Arc::new(RealDebridProvider::with_base_url(
+            reqwest::Client::new(),
+            "rd_ok",
+            format!("http://{addr}"),
+        ))]);
+
+        let ok_torrent = watch_dir.join("linux.torrent");
+        std::fs::write(&ok_torrent, b"d8:announce4:test4:infode").unwrap();
+        let report_ok = scan_watch_dir_once(&engine, &watch_dir).await.unwrap();
+        assert_eq!(report_ok.processed.len(), 1);
+        assert!(watch_dir.join("processed").join("linux.torrent").exists());
+        assert!(!ok_torrent.exists());
+
+        let pkgs = engine.list_packages().await.unwrap();
+        assert!(pkgs
+            .iter()
+            .any(|p| p.downloads.iter().any(|d| d.filename == "watched.iso")));
     }
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use tracing::info;
+use tracing::{info, warn};
 use winchr_core::{CoreConfig, CoreEngine, PackageWithDownloads};
 use winchr_server::ServerConfig;
 
@@ -158,6 +158,9 @@ async fn run_daemon(
     }
 
     let engine = Arc::new(CoreEngine::new(core_config)?);
+    if let Err(err) = engine.install_starter_plugins() {
+        warn!("failed installing starter plugins: {err}");
+    }
     let env_token_configured = std::env::var("WINCHR_API_TOKEN")
         .ok()
         .map(|s| !s.trim().is_empty())

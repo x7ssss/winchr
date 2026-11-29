@@ -278,6 +278,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/hooks/{id}/test", post(post_test_hook))
         .route("/api/plugins", get(get_plugins))
         .route("/api/plugins/reload", post(post_reload_plugins))
+        .route("/api/plugins/install", post(post_install_plugin))
+        .route("/api/plugins/{filename}", delete(delete_plugin))
         .route("/api/tools", get(get_tools))
         .route("/api/ws", get(ws_handler))
         .fallback(static_fallback)
@@ -549,13 +551,7 @@ async fn api_security_middleware(
         }
     }
 
-    let is_mutating = req.method() != Method::GET
-        && req.method() != Method::HEAD
-        && req.method() != Method::OPTIONS;
-    let is_ws = path == "/api/ws";
-    let is_auth_check = path == "/api/auth/check";
-
-    if is_mutating || is_ws || is_auth_check {
+    if req.method() != Method::OPTIONS {
         let valid = extract_request_token(&req)
             .map(|tok| constant_time_eq(tok.as_bytes(), state.api_token.as_bytes()))
             .unwrap_or(false);
@@ -882,6 +878,30 @@ async fn post_reload_plugins(
     let reloaded = state.engine.reload_plugins()?;
     let plugins = state.engine.list_plugins();
     Ok(Json(ReloadPluginsResponse { reloaded, plugins }))
+}
+
+#[derive(Debug, Deserialize)]
+struct InstallPluginRequest {
+    url: String,
+}
+
+async fn post_install_plugin(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<InstallPluginRequest>,
+) -> Result<(StatusCode, Json<PluginInfo>), ApiError> {
+    let installed = state.engine.install_plugin_from_url(&req.url).await?;
+    Ok((StatusCode::CREATED, Json(installed)))
+}
+
+async fn delete_plugin(
+    State(state): State<Arc<AppState>>,
+    Path(filename): Path<String>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let removed = state.engine.delete_plugin(&filename)?;
+    if !removed {
+        return Err(CoreError::NotFound(format!("plugin {filename} not found")).into());
+    }
+    Ok(Json(OkResponse { ok: true }))
 }
 
 async fn get_tools(State(state): State<Arc<AppState>>) -> Result<Json<ToolsStatus>, ApiError> {

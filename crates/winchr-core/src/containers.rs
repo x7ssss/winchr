@@ -39,6 +39,25 @@ impl Default for DlcResolverConfig {
     }
 }
 
+pub fn is_torrent_payload(bytes: &[u8], filename_hint: Option<&str>) -> bool {
+    let ext_hint = filename_hint
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext_hint.ends_with(".torrent") {
+        return true;
+    }
+
+    if bytes.starts_with(b"d") {
+        let prefix = &bytes[..bytes.len().min(256)];
+        return prefix.windows(10).any(|w| w == b"8:announce")
+            || prefix.windows(15).any(|w| w == b"13:announce-list")
+            || prefix.windows(6).any(|w| w == b"4:info");
+    }
+
+    false
+}
+
 pub async fn parse_container_bytes(
     client: &reqwest::Client,
     bytes: &[u8],

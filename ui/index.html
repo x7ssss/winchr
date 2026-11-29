@@ -1032,7 +1032,7 @@
         type="text"
         id="url-input"
         class="url-input"
-        placeholder="Paste URL(s) to probe (space or newline separated)..."
+        placeholder="Paste URLs or magnet:? links..."
         autocomplete="off"
         spellcheck="false"
       />
@@ -1040,14 +1040,14 @@
         <input type="checkbox" id="media-mode-toggle" />
         <span>Media / yt-dlp</span>
       </label>
-      <input type="file" id="container-file-input" accept=".dlc,.metalink,.meta4" class="hidden" />
-      <button type="button" class="btn" id="import-container-btn" title="Import .dlc or .metalink container">
+      <input type="file" id="container-file-input" accept=".dlc,.metalink,.meta4,.torrent" class="hidden" />
+      <button type="button" class="btn" id="import-container-btn" title="Import .dlc, .metalink, or .torrent">
         <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
           <path d="M3 2.5h6.5L13 6v7.5H3z" />
           <path d="M9.5 2.5V6H13" />
           <path d="M8 11.5v-4M6.2 9.2L8 7.4l1.8 1.8" />
         </svg>
-        <span>Import Container (.dlc)</span>
+        <span>Import Container / .torrent</span>
       </button>
       <button type="button" class="btn btn-primary" id="probe-btn">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
@@ -1107,13 +1107,13 @@
         <table id="downloads-table" class="hidden">
           <thead>
             <tr>
-              <th style="width: 30%;">Filename</th>
-              <th style="width: 16%;" class="text-right">Size</th>
-              <th style="width: 19%;">Progress</th>
-              <th style="width: 11%;" class="text-right">Speed</th>
-              <th style="width: 8%;" class="text-right">ETA</th>
-              <th style="width: 8%;">Status</th>
-              <th style="width: 8%;" class="text-right">Actions</th>
+              <th style="width: 25%;">Filename</th>
+              <th style="width: 19%;" class="text-right">Size</th>
+              <th style="width: 17%;">Progress</th>
+              <th style="width: 10%;" class="text-right">Speed</th>
+              <th style="width: 7%;" class="text-right">ETA</th>
+              <th style="width: 13%;">Status</th>
+              <th style="width: 9%;" class="text-right">Actions</th>
             </tr>
           </thead>
           <tbody id="downloads-tbody"></tbody>
@@ -1218,6 +1218,40 @@
         </div>
 
         <div class="modal-section">
+          <div class="section-title">Downloads / Resilience</div>
+          <div class="form-grid">
+            <div class="field">
+              <div class="field-label-row">
+                <label for="set-max-speed-kbps">Max Speed (KB/s, 0 = unlimited)</label>
+              </div>
+              <input type="number" id="set-max-speed-kbps" class="text-input mono-num" min="0" />
+            </div>
+            <div class="field">
+              <div class="field-label-row">
+                <label for="set-min-free-disk-mb">Min Free Disk Space (MB)</label>
+              </div>
+              <input type="number" id="set-min-free-disk-mb" class="text-input mono-num" min="0" />
+            </div>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="set-delete-archives-after-extract" />
+            <span>Delete archives after verified extraction</span>
+          </label>
+          <div class="field">
+            <div class="field-label-row">
+              <label for="set-proxy-list">Rotating Proxy Pool</label>
+              <span class="field-hint">http://, https://, or socks5:// (one per line)</span>
+            </div>
+            <textarea
+              id="set-proxy-list"
+              class="cookies-textarea"
+              placeholder="http://user:pass@proxy.example:8080&#10;socks5://127.0.0.1:1080"
+              spellcheck="false"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="modal-section">
           <div class="section-title">Debrid Accounts</div>
           <div class="field">
             <div class="field-label-row">
@@ -1283,10 +1317,6 @@
 
         <div class="modal-section">
           <div class="section-title">Archive Extraction</div>
-          <label class="checkbox-row">
-            <input type="checkbox" id="set-delete-after-extract" />
-            <span>Delete archives after successful extraction</span>
-          </label>
           <div class="input-row">
             <input
               type="text"
@@ -1307,6 +1337,17 @@
           <div class="section-title">
             <span>Plugins</span>
             <button type="button" class="btn btn-compact" id="plugins-reload-btn">Reload</button>
+          </div>
+          <div class="input-row">
+            <input
+              type="url"
+              id="plugin-url-input"
+              class="text-input"
+              placeholder="https://raw.githubusercontent.com/.../hoster.lua"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="btn" id="plugin-install-btn">Install from URL</button>
           </div>
           <div class="sub-list" id="plugins-list">
             <div class="sub-list-empty">No plugins loaded</div>
@@ -1356,7 +1397,7 @@
             <label class="checkbox-row"><input type="checkbox" id="rule-stop" /><span>Stop evaluating further rules on match</span></label>
           </div>
           <div class="form-grid">
-            <input type="text" id="rule-cond-url" class="text-input mono-num" placeholder="URL regex condition (captures $1, $2...)" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-cond-url" class="text-input mono-num" placeholder="URL regex ($1, $2...)" spellcheck="false" autocomplete="off" />
             <input type="text" id="rule-cond-host" class="text-input mono-num" placeholder="Host regex condition" spellcheck="false" autocomplete="off" />
             <input type="text" id="rule-cond-filename" class="text-input mono-num" placeholder="Filename regex condition" spellcheck="false" autocomplete="off" />
             <input type="text" id="rule-cond-ext" class="text-input mono-num" placeholder="Extension regex (e.g. mkv|zip)" spellcheck="false" autocomplete="off" />
@@ -1364,9 +1405,9 @@
             <input type="number" id="rule-cond-max" class="text-input mono-num" placeholder="Max size (bytes)" min="0" />
           </div>
           <div class="form-grid">
-            <input type="text" id="rule-act-pkg" class="text-input" placeholder="Override Package Name ($1, <host>, <date>)" spellcheck="false" autocomplete="off" />
-            <input type="text" id="rule-act-file" class="text-input" placeholder="Override Filename (<filename_no_ext>_$1.<ext>)" spellcheck="false" autocomplete="off" />
-            <input type="text" id="rule-act-dir" class="text-input" placeholder="Override Save Dir (/downloads/<package_name>)" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-act-pkg" class="text-input" placeholder="Package name ($1, <host>)" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-act-file" class="text-input" placeholder="Filename (<filename_no_ext>_$1.<ext>)" spellcheck="false" autocomplete="off" />
+            <input type="text" id="rule-act-dir" class="text-input" placeholder="Save dir (<package_name>)" spellcheck="false" autocomplete="off" />
             <select id="rule-act-prio" class="select-input">
               <option value="">Priority: Default</option>
               <option value="high">Priority: High</option>
@@ -1527,10 +1568,15 @@
         cookiesImportBtn: document.getElementById("cookies-import-btn"),
         cookiesClearBtn: document.getElementById("cookies-clear-btn"),
         cookiesTextarea: document.getElementById("cookies-textarea"),
-        setDeleteAfterExtract: document.getElementById("set-delete-after-extract"),
+        setMaxSpeedKbps: document.getElementById("set-max-speed-kbps"),
+        setMinFreeDiskMb: document.getElementById("set-min-free-disk-mb"),
+        setDeleteArchivesAfterExtract: document.getElementById("set-delete-archives-after-extract"),
+        setProxyList: document.getElementById("set-proxy-list"),
         passwordInput: document.getElementById("password-input"),
         passwordAddBtn: document.getElementById("password-add-btn"),
         passwordList: document.getElementById("password-list"),
+        pluginUrlInput: document.getElementById("plugin-url-input"),
+        pluginInstallBtn: document.getElementById("plugin-install-btn"),
         pluginsReloadBtn: document.getElementById("plugins-reload-btn"),
         pluginsList: document.getElementById("plugins-list"),
         toolsRefreshBtn: document.getElementById("tools-refresh-btn"),
@@ -1733,7 +1779,7 @@
             if (GRABBER_STATUSES.has(dl.status)) {
               gItems.push(dl);
               grabberCount++;
-              if (dl.status === "grabbed") {
+              if (dl.status === "grabbed" && !dl.disabled) {
                 grabberOnlineCount++;
               }
             } else {
@@ -2008,6 +2054,8 @@
 
             const tdSize = document.createElement("td");
             tdSize.className = "text-right mono-num";
+            tdSize.style.whiteSpace = "nowrap";
+            tdSize.style.fontSize = "12px";
             tdSize.textContent = dl.total_bytes !== null && dl.total_bytes !== undefined
               ? formatBytes(dl.downloaded_bytes) + " / " + formatBytes(dl.total_bytes)
               : formatBytes(dl.downloaded_bytes);
@@ -2058,7 +2106,21 @@
             const st = document.createElement("span");
             st.className = "status-label status-" + dl.status;
             st.textContent = statusDisplay(dl.status);
+            if (dl.error) {
+              st.title = dl.error;
+            } else if (dl.checksum_status) {
+              st.title = "Checksum: " + dl.checksum_status;
+            }
             tdStatus.appendChild(st);
+            if (dl.checksum_status && !dl.error) {
+              const cs = document.createElement("div");
+              cs.className = "subline mono-num " + (
+                dl.checksum_status.startsWith("passed") ? "tool-status-found" : "err-text"
+              );
+              cs.textContent = dl.checksum_status;
+              cs.title = "Checksum: " + dl.checksum_status;
+              tdStatus.appendChild(cs);
+            }
 
             const tdActions = document.createElement("td");
             const actions = document.createElement("div");
@@ -2263,6 +2325,18 @@
       }
 
       function applyProgressEvent(ev) {
+        if (typeof ev.download_id === "string" && ev.download_id.startsWith("cloud:")) {
+          if (state.probing) {
+            if (ev.status === "downloading" && ev.total_bytes) {
+              const pct = Math.min(100, Math.round((ev.downloaded_bytes / ev.total_bytes) * 100));
+              el.probeBtnLabel.textContent = "Cloud " + pct + "%";
+            } else if (ev.status === "queued") {
+              el.probeBtnLabel.textContent = "Cloud Queued";
+            }
+          }
+          return;
+        }
+
         if (ev.status === "removed") {
           state.selectedGrabIds.delete(ev.download_id);
           state.expandedMirrors.delete(ev.download_id);
@@ -2284,6 +2358,11 @@
               }
               dl.status = ev.status;
               dl.error = ev.error ?? null;
+              if (ev.checksum_status !== undefined) {
+                dl.checksum_status = ev.checksum_status;
+              } else if (ev.status === "queued" || ev.status === "downloading") {
+                dl.checksum_status = null;
+              }
               if (ev.status === "downloading") {
                 state.liveMetrics.set(ev.download_id, {
                   speed_bps: ev.speed_bps,
@@ -2376,7 +2455,12 @@
         el.setDebridPriority.value = view.debrid_priority || "real_debrid,torbox,alldebrid,premiumize,offcloud,debrid_link";
         el.setDebridNoFreeFallback.checked = Boolean(view.debrid_no_free_fallback);
         el.setCookiesCount.textContent = String(view.cookies_count ?? 0);
-        el.setDeleteAfterExtract.checked = Boolean(view.delete_after_extract);
+        el.setMaxSpeedKbps.value = String(view.max_speed_kbps ?? 0);
+        el.setMinFreeDiskMb.value = String(view.min_free_disk_mb ?? 1024);
+        el.setDeleteArchivesAfterExtract.checked = Boolean(
+          view.delete_archives_after_extract || view.delete_after_extract
+        );
+        el.setProxyList.value = view.proxy_list || "";
         el.setClipboardWatch.checked = view.clipboard_watch !== false;
         el.setCnlEnable.checked = Boolean(view.enable_cnl);
         el.setYtdlpPath.value = view.ytdlp_path || "";
@@ -2459,14 +2543,25 @@
           row.className = "sub-list-row";
           const name = document.createElement("span");
           name.className = "sub-list-main";
-          name.textContent = plugin.name;
+          const ver = plugin.version ? " v" + plugin.version : "";
+          name.textContent = plugin.name + ver;
           name.title = plugin.filename;
+          const actions = document.createElement("div");
+          actions.className = "modal-footer-actions";
           const domains = document.createElement("span");
           domains.className = "sub-list-meta mono-num";
           domains.textContent = (plugin.domains || []).join(", ");
           domains.title = plugin.filename;
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn-icon danger";
+          rmBtn.title = "Delete " + plugin.filename;
+          rmBtn.appendChild(trashIcon());
+          rmBtn.addEventListener("click", () => deletePlugin(plugin.filename));
+          actions.appendChild(domains);
+          actions.appendChild(rmBtn);
           row.appendChild(name);
-          row.appendChild(domains);
+          row.appendChild(actions);
           el.pluginsList.appendChild(row);
         }
       }
@@ -2494,6 +2589,7 @@
           { label: "unrar", value: tools && tools.unrar },
           { label: "yt-dlp", value: tools && tools["yt-dlp"] },
           { label: "ffmpeg", value: tools && tools.ffmpeg },
+          { label: "looker (MEGA.nz)", value: tools && tools.looker },
         ];
         for (const entry of entries) {
           const row = document.createElement("div");
@@ -2942,6 +3038,16 @@
           setModalStatus("Default chunks must be at least 1.", "err");
           return;
         }
+        const maxSpeed = Number.parseInt(el.setMaxSpeedKbps.value || "0", 10);
+        if (!Number.isFinite(maxSpeed) || maxSpeed < 0) {
+          setModalStatus("Max speed must be 0 or greater.", "err");
+          return;
+        }
+        const minFreeDisk = Number.parseInt(el.setMinFreeDiskMb.value || "0", 10);
+        if (!Number.isFinite(minFreeDisk) || minFreeDisk < 0) {
+          setModalStatus("Min free disk space must be 0 or greater.", "err");
+          return;
+        }
 
         const payload = {
           download_dir: el.setDownloadDir.value.trim(),
@@ -2951,7 +3057,11 @@
           tls_profile: el.setTlsProfile.value,
           debrid_priority: el.setDebridPriority.value.trim() || "real_debrid,torbox,alldebrid,premiumize,offcloud,debrid_link",
           debrid_no_free_fallback: el.setDebridNoFreeFallback.checked,
-          delete_after_extract: el.setDeleteAfterExtract.checked,
+          delete_archives_after_extract: el.setDeleteArchivesAfterExtract.checked,
+          delete_after_extract: el.setDeleteArchivesAfterExtract.checked,
+          max_speed_kbps: maxSpeed,
+          min_free_disk_mb: minFreeDisk,
+          proxy_list: el.setProxyList.value,
           clipboard_watch: el.setClipboardWatch.checked,
           enable_cnl: el.setCnlEnable.checked,
           ytdlp_path: el.setYtdlpPath.value.trim(),
@@ -3198,6 +3308,51 @@
         }
       }
 
+      async function installPluginFromUrl() {
+        const url = (el.pluginUrlInput.value || "").trim();
+        if (!url) {
+          setModalStatus("Enter an https:// plugin URL.", "err");
+          return;
+        }
+        setModalStatus("");
+        el.pluginInstallBtn.disabled = true;
+        try {
+          const resp = await apiFetch("/api/plugins/install", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) {
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          el.pluginUrlInput.value = "";
+          await fetchPlugins();
+          setModalStatus("Installed plugin " + (data.filename || data.name) + ".", "ok");
+        } catch (err) {
+          setModalStatus("Plugin install failed: " + err.message, "err");
+        } finally {
+          el.pluginInstallBtn.disabled = false;
+        }
+      }
+
+      async function deletePlugin(filename) {
+        setModalStatus("");
+        try {
+          const resp = await apiFetch("/api/plugins/" + encodeURIComponent(filename), {
+            method: "DELETE",
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          await fetchPlugins();
+          setModalStatus("Deleted plugin " + filename + ".", "ok");
+        } catch (err) {
+          setModalStatus("Failed to delete plugin: " + err.message, "err");
+        }
+      }
+
       el.tabGrabber.addEventListener("click", () => setTab("grabber"));
       el.tabDownloads.addEventListener("click", () => setTab("downloads"));
       el.probeBtn.addEventListener("click", probeFromInput);
@@ -3280,6 +3435,13 @@
         }
       });
       el.pluginsReloadBtn.addEventListener("click", reloadPlugins);
+      el.pluginInstallBtn.addEventListener("click", installPluginFromUrl);
+      el.pluginUrlInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          installPluginFromUrl();
+        }
+      });
       el.toolsRefreshBtn.addEventListener("click", () => {
         fetchTools()
           .then(() => setModalStatus("External tools refreshed.", "ok"))

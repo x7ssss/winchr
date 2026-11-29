@@ -82,8 +82,16 @@ async fn cnl_disabled_by_default_and_security_guards_enforced() {
 
     let client = reqwest::Client::new();
 
-    // Missing token rejected on mutating endpoints
+    // Missing token rejected on both GET and mutating endpoints
     for (method, path) in [
+        (Method::GET, "/api/packages"),
+        (Method::GET, "/api/settings"),
+        (Method::GET, "/api/passwords"),
+        (Method::GET, "/api/plugins"),
+        (Method::GET, "/api/tools"),
+        (Method::GET, "/api/rules"),
+        (Method::GET, "/api/hooks"),
+        (Method::GET, "/api/debrid/accounts"),
         (Method::POST, "/api/grab"),
         (Method::POST, "/api/settings"),
         (Method::POST, "/api/passwords"),
@@ -102,7 +110,15 @@ async fn cnl_disabled_by_default_and_security_guards_enforced() {
         );
     }
 
-    // Wrong token rejected
+    // Wrong token rejected on GET and POST
+    let bad_get_resp = client
+        .get(format!("http://{api_addr}/api/packages"))
+        .bearer_auth("wrong_token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_get_resp.status(), StatusCode::UNAUTHORIZED);
+
     let bad_tok_resp = client
         .post(format!("http://{api_addr}/api/settings"))
         .header("X-Winchr-Token", "wrong_token")
@@ -111,6 +127,16 @@ async fn cnl_disabled_by_default_and_security_guards_enforced() {
         .await
         .unwrap();
     assert_eq!(bad_tok_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Cross-origin GET with valid token also rejected with 403
+    let evil_get = client
+        .get(format!("http://{api_addr}/api/packages"))
+        .bearer_auth(&token)
+        .header(header::ORIGIN, "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_get.status(), StatusCode::FORBIDDEN);
 
     // WebSocket requires token & rejects cross-origin even with valid token
     let ws_no_tok = client
@@ -394,6 +420,7 @@ async fn server_api_static_ui_and_cnl_endpoints() {
 
     let pkgs_from_cnl: Vec<PackageWithDownloads> = client
         .get(format!("http://{api_addr}/api/packages"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -464,6 +491,7 @@ async fn server_api_static_ui_and_cnl_endpoints() {
 
     let get_set: serde_json::Value = client
         .get(format!("http://{api_addr}/api/settings"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -505,6 +533,7 @@ async fn server_api_static_ui_and_cnl_endpoints() {
 
     let pw_list: Vec<serde_json::Value> = client
         .get(format!("http://{api_addr}/api/passwords"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -524,6 +553,7 @@ async fn server_api_static_ui_and_cnl_endpoints() {
 
     let plugins_list: Vec<serde_json::Value> = client
         .get(format!("http://{api_addr}/api/plugins"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -543,13 +573,14 @@ async fn server_api_static_ui_and_cnl_endpoints() {
     // 2d. External tools endpoint, media/clipboard settings persistence, and explicit media fallback
     let tools_resp = client
         .get(format!("http://{api_addr}/api/tools"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap();
     assert_eq!(tools_resp.status(), StatusCode::OK);
     let tools_json: serde_json::Value = tools_resp.json().await.unwrap();
     let tools_obj = tools_json.as_object().unwrap();
-    for expected_key in ["7z", "unrar", "yt-dlp", "ffmpeg"] {
+    for expected_key in ["7z", "unrar", "yt-dlp", "ffmpeg", "looker"] {
         assert!(
             tools_obj.contains_key(expected_key),
             "missing key {expected_key} in /api/tools response"
@@ -660,6 +691,7 @@ async fn server_api_static_ui_and_cnl_endpoints() {
     for _ in 0..60 {
         let pkgs: Vec<PackageWithDownloads> = client
             .get(format!("http://{api_addr}/api/packages"))
+            .bearer_auth(&token)
             .send()
             .await
             .unwrap()
@@ -698,6 +730,7 @@ async fn server_api_static_ui_and_cnl_endpoints() {
 
     let pkgs_after: Vec<PackageWithDownloads> = client
         .get(format!("http://{api_addr}/api/packages"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -838,6 +871,7 @@ async fn phase4a_rules_hooks_and_container_endpoints() {
 
     let rules_list: Vec<serde_json::Value> = client
         .get(format!("http://{api_addr}/api/rules"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -925,6 +959,7 @@ async fn phase4a_rules_hooks_and_container_endpoints() {
     // 4. Settings TLS profile live switching + /api/tools browser_tls_compiled field
     let tools_json: serde_json::Value = client
         .get(format!("http://{api_addr}/api/tools"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -1398,6 +1433,7 @@ async fn debrid_accounts_and_mirror_merge_split_endpoints() {
 
     let list_acc: Vec<serde_json::Value> = client
         .get(format!("http://{api_addr}/api/debrid/accounts"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -1472,6 +1508,7 @@ async fn debrid_accounts_and_mirror_merge_split_endpoints() {
 
     let pkgs_after: Vec<PackageWithDownloads> = client
         .get(format!("http://{api_addr}/api/packages"))
+        .bearer_auth(&token)
         .send()
         .await
         .unwrap()
@@ -1479,6 +1516,170 @@ async fn debrid_accounts_and_mirror_merge_split_endpoints() {
         .await
         .unwrap();
     assert_eq!(pkgs_after[0].downloads.len(), 2);
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn cloud_torrent_and_plugin_install_delete_api_contracts() {
+    let tmp = TestTempDir::new("v03a_api");
+    let plugins_dir = tmp.0.join("plugins");
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+    std::fs::write(
+        plugins_dir.join("sample.lua"),
+        r#"return { name = "Sample", version = "0.1.0", domains = { "sample.example" }, resolve = function(u) return u end }"#,
+    )
+    .unwrap();
+
+    let engine = Arc::new(
+        CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: tmp.0.join("downloads"),
+            plugins_dir: plugins_dir.clone(),
+            ..CoreConfig::default()
+        })
+        .unwrap(),
+    );
+
+    let bound = winchr_server::bind(
+        Arc::clone(&engine),
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            api_token: Some("v03a-test-token".to_string()),
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let api_addr = bound.addr;
+    let token = bound.api_token().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = bound
+            .serve(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // GET /api/plugins includes version metadata
+    let listed: Vec<serde_json::Value> = client
+        .get(format!("http://{api_addr}/api/plugins"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["filename"], "sample.lua");
+    assert_eq!(listed[0]["version"], "0.1.0");
+
+    // POST /api/plugins/install requires Bearer auth and rejects non-https URL
+    let no_auth = client
+        .post(format!("http://{api_addr}/api/plugins/install"))
+        .json(&serde_json::json!({ "url": "https://example.com/a.lua" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_scheme = client
+        .post(format!("http://{api_addr}/api/plugins/install"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "url": "http://example.com/a.lua" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_scheme.status(), StatusCode::BAD_REQUEST);
+
+    // DELETE /api/plugins/{filename} rejects traversal & non-.lua, deletes valid plugin
+    let bad_del = client
+        .delete(format!("http://{api_addr}/api/plugins/..%2Fsample.lua"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_del.status(), StatusCode::BAD_REQUEST);
+
+    let bad_ext = client
+        .delete(format!("http://{api_addr}/api/plugins/sample.txt"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ext.status(), StatusCode::BAD_REQUEST);
+
+    let ok_del = client
+        .delete(format!("http://{api_addr}/api/plugins/sample.lua"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_del.status(), StatusCode::OK);
+    assert!(!plugins_dir.join("sample.lua").exists());
+
+    let missing_del = client
+        .delete(format!("http://{api_addr}/api/plugins/sample.lua"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_del.status(), StatusCode::NOT_FOUND);
+
+    // Magnet & .torrent fail cleanly with 409 Conflict when no Debrid provider is configured
+    let mag_resp = client
+        .post(format!("http://{api_addr}/api/grab"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "urls": ["magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mag_resp.status(), StatusCode::CONFLICT);
+
+    let tor_resp = client
+        .post(format!("http://{api_addr}/api/grab/container"))
+        .bearer_auth(&token)
+        .header("X-Filename", "distro.torrent")
+        .body(b"d8:announce4:test4:infode".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tor_resp.status(), StatusCode::CONFLICT);
+
+    // v0.3B resilience & proxy settings validation + persistence
+    let bad_proxy = client
+        .post(format!("http://{api_addr}/api/settings"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "proxy_list": "ftp://invalid-proxy:21" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_proxy.status(), StatusCode::BAD_REQUEST);
+
+    let ok_resilience = client
+        .post(format!("http://{api_addr}/api/settings"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "max_speed_kbps": 512,
+            "min_free_disk_mb": 2048,
+            "delete_archives_after_extract": true,
+            "proxy_list": "http://u:p@127.0.0.1:8080\nsocks5://127.0.0.1:1080"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resilience.status(), StatusCode::OK);
+    let saved_res: serde_json::Value = ok_resilience.json().await.unwrap();
+    assert_eq!(saved_res["max_speed_kbps"], 512);
+    assert_eq!(saved_res["min_free_disk_mb"], 2048);
+    assert_eq!(saved_res["delete_archives_after_extract"], true);
 
     let _ = tx.send(());
 }

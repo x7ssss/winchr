@@ -143,6 +143,7 @@ impl DebridProvider for DebridLinkProvider {
             .http
             .get(parsed_url)
             .without_cookies()
+            .without_proxy()
             .bearer_auth(&self.api_key)
             .timeout(Duration::from_secs(15))
             .send()
@@ -217,6 +218,7 @@ impl DebridProvider for DebridLinkProvider {
             .http
             .post(parsed_url)
             .without_cookies()
+            .without_proxy()
             .bearer_auth(&self.api_key)
             .form_pairs(&[("url", url)])
             .timeout(Duration::from_secs(20))

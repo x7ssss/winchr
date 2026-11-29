@@ -6,6 +6,8 @@ use crate::debrid::DEFAULT_DEBRID_PRIORITY;
 use crate::error::CoreError;
 use crate::http::TlsProfile;
 
+pub const DEFAULT_MIN_FREE_DISK_MB: u64 = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadStatus {
@@ -145,12 +147,16 @@ pub struct Download {
     pub id: String,
     pub package_id: String,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
     pub filename: String,
     pub total_bytes: Option<u64>,
     pub downloaded_bytes: u64,
     pub status: DownloadStatus,
     pub supports_range: bool,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_status: Option<String>,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<HashMap<String, String>>,
@@ -227,6 +233,8 @@ pub struct ProgressEvent {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +294,7 @@ pub struct StoredSettings {
     pub debrid_priority: String,
     pub debrid_no_free_fallback: bool,
     pub delete_after_extract: bool,
+    pub delete_archives_after_extract: bool,
     pub ytdlp_path: Option<String>,
     pub ffmpeg_path: Option<String>,
     pub clipboard_watch: bool,
@@ -293,6 +302,9 @@ pub struct StoredSettings {
     pub tls_profile: TlsProfile,
     pub watch_dir: Option<String>,
     pub watch_interval_secs: u64,
+    pub proxy_list: String,
+    pub max_speed_kbps: u64,
+    pub min_free_disk_mb: u64,
 }
 
 impl Default for StoredSettings {
@@ -310,6 +322,7 @@ impl Default for StoredSettings {
             debrid_priority: DEFAULT_DEBRID_PRIORITY.to_string(),
             debrid_no_free_fallback: false,
             delete_after_extract: false,
+            delete_archives_after_extract: false,
             ytdlp_path: None,
             ffmpeg_path: None,
             clipboard_watch: true,
@@ -317,6 +330,9 @@ impl Default for StoredSettings {
             tls_profile: TlsProfile::default_for_build(),
             watch_dir: None,
             watch_interval_secs: 5,
+            proxy_list: String::new(),
+            max_speed_kbps: 0,
+            min_free_disk_mb: DEFAULT_MIN_FREE_DISK_MB,
         }
     }
 }
@@ -343,6 +359,7 @@ pub struct SettingsView {
     pub debrid_no_free_fallback: bool,
     pub cookies_count: usize,
     pub delete_after_extract: bool,
+    pub delete_archives_after_extract: bool,
     pub ytdlp_path: Option<String>,
     pub ffmpeg_path: Option<String>,
     pub clipboard_watch: bool,
@@ -351,6 +368,9 @@ pub struct SettingsView {
     pub browser_tls_compiled: bool,
     pub watch_dir: Option<String>,
     pub watch_interval_secs: u64,
+    pub proxy_list: String,
+    pub max_speed_kbps: u64,
+    pub min_free_disk_mb: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -367,6 +387,7 @@ pub struct SettingsUpdate {
     pub debrid_priority: Option<String>,
     pub debrid_no_free_fallback: Option<bool>,
     pub delete_after_extract: Option<bool>,
+    pub delete_archives_after_extract: Option<bool>,
     pub ytdlp_path: Option<String>,
     pub ffmpeg_path: Option<String>,
     pub clipboard_watch: Option<bool>,
@@ -374,6 +395,9 @@ pub struct SettingsUpdate {
     pub tls_profile: Option<TlsProfile>,
     pub watch_dir: Option<String>,
     pub watch_interval_secs: Option<u64>,
+    pub proxy_list: Option<String>,
+    pub max_speed_kbps: Option<u64>,
+    pub min_free_disk_mb: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +408,7 @@ pub struct ToolsStatus {
     #[serde(rename = "yt-dlp")]
     pub ytdlp: Option<String>,
     pub ffmpeg: Option<String>,
+    pub looker: Option<String>,
     pub browser_tls_compiled: bool,
 }
 
@@ -396,8 +421,32 @@ pub struct PasswordEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedTorrentFile {
+    pub url: String,
+    pub filename: Option<String>,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DebridTorrentJob {
+    pub provider: String,
+    pub job_id: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum DebridTorrentStatus {
+    Queued,
+    Downloading(f32),
+    Ready(Vec<ResolvedTorrentFile>),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PluginInfo {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub domains: Vec<String>,
     pub filename: String,
 }

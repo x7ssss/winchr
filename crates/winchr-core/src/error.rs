@@ -35,6 +35,9 @@ pub enum CoreError {
     #[error("server ignored range request")]
     RangeIgnored,
 
+    #[error("download URL expired: {0}")]
+    UrlExpired(String),
+
     #[error("plugin error: {0}")]
     Plugin(String),
 
