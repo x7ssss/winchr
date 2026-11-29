@@ -2,8 +2,10 @@ FROM rust:1-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
+    g++ \
     libc6-dev \
     cmake \
+    git \
     perl \
     pkg-config \
     libclang-dev \

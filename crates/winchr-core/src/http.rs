@@ -316,7 +316,7 @@ async fn send_reqwest(
 }
 
 #[cfg(feature = "browser-tls")]
-fn build_wreq_client(emulation: wreq_util::Emulation) -> CoreResult<wreq::Client> {
+fn build_wreq_client(emulation: wreq_util::Profile) -> CoreResult<wreq::Client> {
     wreq::Client::builder()
         .emulation(emulation)
         .connect_timeout(Duration::from_secs(15))
