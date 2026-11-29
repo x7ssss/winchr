@@ -31,6 +31,7 @@ pub use error::{CoreError, CoreResult};
 pub use folder_watch::{
     parse_crawljob, parse_txt_urls, scan_watch_dir_once, CrawlJob, WatchScanReport,
 };
+pub use grabber::normalize_url_for_dedup;
 pub use hooks::{HookEntry, HookEvent, HookExecutionResult, HookInput, HookPayload, HookType};
 pub use http::{is_browser_tls_compiled, HttpClient, TlsProfile};
 pub use models::{

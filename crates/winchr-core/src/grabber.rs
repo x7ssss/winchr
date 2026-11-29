@@ -348,7 +348,7 @@ async fn probe_http_direct(
 
     let head_attempt = head_req.send().await;
 
-    let mut head_meta: Option<(Option<u64>, bool, String)> = None;
+    let mut head_meta: Option<(Option<u64>, bool, String, bool)> = None;
     let mut head_error: Option<String> = None;
 
     match head_attempt {
@@ -365,7 +365,7 @@ async fn probe_http_direct(
                             .any(|part| part.trim().eq_ignore_ascii_case("bytes"))
                     })
                     .unwrap_or(false);
-                let filename = extract_filename(headers, &final_url);
+                let (filename, from_cd) = extract_filename_with_source(headers, &final_url);
 
                 // If HEAD gave both length and explicit byte range support (or zero-byte length), we're done.
                 if matches!(content_length, Some(0))
@@ -381,7 +381,7 @@ async fn probe_http_direct(
                     );
                 }
 
-                head_meta = Some((content_length, accept_ranges_bytes, filename));
+                head_meta = Some((content_length, accept_ranges_bytes, filename, from_cd));
             } else {
                 head_error = Some(format!("HTTP {}", resp.status()));
             }
@@ -407,7 +407,7 @@ async fn probe_http_direct(
             let status = resp.status();
             let final_url = resp.final_url().clone();
             let headers = resp.headers();
-            let filename = extract_filename(headers, &final_url);
+            let (filename, get_from_cd) = extract_filename_with_source(headers, &final_url);
 
             if status == StatusCode::PARTIAL_CONTENT {
                 let total_bytes = headers
@@ -418,7 +418,11 @@ async fn probe_http_direct(
 
                 return make_probed(
                     parsed.to_string(),
-                    pick_better_filename(filename, head_meta.as_ref().map(|m| m.2.as_str())),
+                    pick_better_filename(
+                        filename,
+                        get_from_cd,
+                        head_meta.as_ref().map(|m| (m.2.as_str(), m.3)),
+                    ),
                     total_bytes,
                     true,
                     true,
@@ -432,7 +436,11 @@ async fn probe_http_direct(
 
                 return make_probed(
                     parsed.to_string(),
-                    pick_better_filename(filename, head_meta.as_ref().map(|m| m.2.as_str())),
+                    pick_better_filename(
+                        filename,
+                        get_from_cd,
+                        head_meta.as_ref().map(|m| (m.2.as_str(), m.3)),
+                    ),
                     total_bytes,
                     false,
                     true,
@@ -449,7 +457,11 @@ async fn probe_http_direct(
                 if total_bytes == Some(0) {
                     return make_probed(
                         parsed.to_string(),
-                        pick_better_filename(filename, head_meta.as_ref().map(|m| m.2.as_str())),
+                        pick_better_filename(
+                            filename,
+                            get_from_cd,
+                            head_meta.as_ref().map(|m| (m.2.as_str(), m.3)),
+                        ),
                         Some(0),
                         false,
                         true,
@@ -458,7 +470,7 @@ async fn probe_http_direct(
                 }
             }
 
-            if let Some((len, supports_range, head_filename)) = head_meta {
+            if let Some((len, supports_range, head_filename, _)) = head_meta {
                 return make_probed(
                     parsed.to_string(),
                     head_filename,
@@ -479,7 +491,7 @@ async fn probe_http_direct(
             )
         }
         Err(e) => {
-            if let Some((len, supports_range, head_filename)) = head_meta {
+            if let Some((len, supports_range, head_filename, _)) = head_meta {
                 return make_probed(
                     parsed.to_string(),
                     head_filename,
@@ -619,11 +631,60 @@ pub fn deduplicate_filenames(probed: &mut [ProbedUrl]) {
     }
 }
 
-fn pick_better_filename(primary: String, fallback: Option<&str>) -> String {
+/// Normalizes an HTTP(S) or magnet URL for LinkGrabber duplicate detection:
+/// - trims surrounding whitespace
+/// - canonicalizes scheme, host, default port, and root path via `url::Url`
+/// - strips `#fragment` on HTTP(S) URLs since fragments are client-side only
+pub fn normalize_url_for_dedup(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            parsed.set_fragment(None);
+        }
+        return parsed.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Filters out URLs whose normalized form is already in `existing_normalized` or appeared earlier
+/// in `urls`, preserving original insertion order.
+pub fn filter_duplicate_urls(
+    urls: Vec<String>,
+    existing_normalized: &HashSet<String>,
+) -> Vec<String> {
+    let mut seen_batch = HashSet::new();
+    let mut out = Vec::with_capacity(urls.len());
+    for url in urls {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_url_for_dedup(&trimmed);
+        if existing_normalized.contains(&norm) || !seen_batch.insert(norm) {
+            continue;
+        }
+        out.push(trimmed);
+    }
+    out
+}
+
+fn pick_better_filename(
+    primary: String,
+    primary_from_cd: bool,
+    fallback: Option<(&str, bool)>,
+) -> String {
+    if primary_from_cd {
+        return primary;
+    }
+    if let Some((fb, true)) = fallback {
+        if !fb.is_empty() {
+            return fb.to_string();
+        }
+    }
     if primary != "download.bin" {
         return primary;
     }
-    if let Some(fb) = fallback {
+    if let Some((fb, _)) = fallback {
         if !fb.is_empty() {
             return fb.to_string();
         }
@@ -649,6 +710,10 @@ pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
 }
 
 pub fn extract_filename(headers: &HeaderMap, final_url: &Url) -> String {
+    extract_filename_with_source(headers, final_url).0
+}
+
+fn extract_filename_with_source(headers: &HeaderMap, final_url: &Url) -> (String, bool) {
     if let Some(cd) = headers
         .get(CONTENT_DISPOSITION)
         .and_then(|v| v.to_str().ok())
@@ -656,12 +721,12 @@ pub fn extract_filename(headers: &HeaderMap, final_url: &Url) -> String {
         if let Some(name) = parse_content_disposition_filename(cd) {
             let clean = sanitize_filename(&name);
             if !clean.is_empty() {
-                return clean;
+                return (clean, true);
             }
         }
     }
 
-    fallback_filename_from_url(final_url)
+    (fallback_filename_from_url(final_url), false)
 }
 
 fn fallback_filename_from_url(url: &Url) -> String {
@@ -1003,5 +1068,155 @@ mod tests {
         assert!(!direct.debrid_failed);
         assert_eq!(direct.url, source_url);
         assert!(free_hit.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn probe_follows_redirects_and_resolves_filename_and_range_support() {
+        let app = Router::new()
+            .route(
+                "/x7ssss/winchr/releases/download/v0.3.1/winchr_0.3.1_x64-setup.exe",
+                any(|| async {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, "/release-assets/cdn/blob_123?sig=ok")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/release-assets/cdn/blob_123",
+                any(
+                    |method: Method, headers: axum::http::HeaderMap| async move {
+                        if method == Method::HEAD {
+                            // Signed CDN URL rejects HEAD -> forces GET Range: bytes=0-0 fallback through 302
+                            return Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if headers.contains_key(header::RANGE) {
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::CONTENT_RANGE, "bytes 0-0/2048")
+                                .header(
+                                    header::CONTENT_DISPOSITION,
+                                    "attachment; filename=\"winchr_0.3.1_x64-setup.exe\"",
+                                )
+                                .body(Body::from("X"))
+                                .unwrap();
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, "2048")
+                            .body(Body::from("X"))
+                            .unwrap()
+                    },
+                ),
+            )
+            .route(
+                "/short-301",
+                any(|| async {
+                    Response::builder()
+                        .status(StatusCode::MOVED_PERMANENTLY)
+                        .header(header::LOCATION, "/hop-308")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/hop-308",
+                any(|| async {
+                    Response::builder()
+                        .status(StatusCode::PERMANENT_REDIRECT)
+                        .header(header::LOCATION, "/cdn/final_from_redirect_url.zip")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/cdn/final_from_redirect_url.zip",
+                any(|method: Method| async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, "4096")
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .body(if method == Method::HEAD {
+                            Body::empty()
+                        } else {
+                            Body::from("Z")
+                        })
+                        .unwrap()
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client =
+            HttpClient::with_standard(reqwest::Client::new(), Arc::new(CookieJar::default()))
+                .unwrap();
+
+        // 1. 302 Found -> 200 OK / 206 Partial Content reports Online (Range) + Content-Disposition name
+        let github_style = probe_url(
+            &client,
+            &format!(
+                "http://{addr}/x7ssss/winchr/releases/download/v0.3.1/winchr_0.3.1_x64-setup.exe"
+            ),
+        )
+        .await;
+        assert!(
+            github_style.online,
+            "expected 302 release download to probe online: {:?}",
+            github_style.error
+        );
+        assert!(github_style.supports_range, "expected Online (Range)");
+        assert_eq!(github_style.total_bytes, Some(2048));
+        assert_eq!(github_style.filename, "winchr_0.3.1_x64-setup.exe");
+
+        // 2. 301 -> 308 chain resolves filename from the final redirected URL when Content-Disposition is absent
+        let url_name = probe_url(&client, &format!("http://{addr}/short-301")).await;
+        assert!(
+            url_name.online,
+            "expected 301->308 redirect chain to probe online: {:?}",
+            url_name.error
+        );
+        assert!(url_name.supports_range);
+        assert_eq!(url_name.total_bytes, Some(4096));
+        assert_eq!(url_name.filename, "final_from_redirect_url.zip");
+    }
+
+    #[test]
+    fn normalizes_and_deduplicates_urls_cleanly() {
+        assert_eq!(
+            normalize_url_for_dedup("  HTTPS://Example.COM:443/path/File.zip#part2  "),
+            "https://example.com/path/File.zip"
+        );
+        assert_eq!(
+            normalize_url_for_dedup("http://Example.COM:80/a.bin#frag"),
+            "http://example.com/a.bin"
+        );
+
+        let mut existing = HashSet::new();
+        existing.insert("https://example.com/already.zip".to_string());
+
+        let filtered = filter_duplicate_urls(
+            vec![
+                "https://EXAMPLE.COM:443/already.zip#copy".to_string(),
+                "https://example.com/new.zip#first".to_string(),
+                "https://EXAMPLE.COM/new.zip#second".to_string(),
+                "https://other.org/another.zip".to_string(),
+            ],
+            &existing,
+        );
+        assert_eq!(
+            filtered,
+            vec![
+                "https://example.com/new.zip#first".to_string(),
+                "https://other.org/another.zip".to_string(),
+            ]
+        );
     }
 }

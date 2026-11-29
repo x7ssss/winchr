@@ -3,7 +3,7 @@
 # Before publishing to AUR, replace _repo and regenerate sha256sums via updpkgsums.
 
 pkgname=winchr-bin
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc="Native, auditable download manager written in Rust (headless CLI & desktop)"
 arch=('x86_64')

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -413,6 +413,48 @@ impl Database {
                 out.push(row?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    pub async fn list_linkgrabber_urls(&self, include_failed: bool) -> CoreResult<HashSet<String>> {
+        self.run_blocking(move |conn| {
+            let query = if include_failed {
+                "SELECT url, source_url, mirror_urls_json
+                 FROM downloads
+                 WHERE status IN ('grabbed', 'offline', 'debrid_failed')"
+            } else {
+                "SELECT url, source_url, mirror_urls_json
+                 FROM downloads
+                 WHERE status = 'grabbed'"
+            };
+            let mut stmt = conn.prepare(query)?;
+            let rows = stmt.query_map([], |row| {
+                let url: String = row.get(0)?;
+                let source_url: Option<String> = row.get(1)?;
+                let mirror_json: Option<String> = row.get(2)?;
+                Ok((url, source_url, mirror_json))
+            })?;
+
+            let mut urls = HashSet::new();
+            for row in rows {
+                let (url, source_url, mirror_json) = row?;
+                urls.insert(crate::grabber::normalize_url_for_dedup(&url));
+                if let Some(src) = source_url {
+                    urls.insert(crate::grabber::normalize_url_for_dedup(&src));
+                }
+                if let Some(json) = mirror_json {
+                    if let Ok(mirrors) = serde_json::from_str::<Vec<MirrorEntry>>(&json) {
+                        for m in mirrors {
+                            urls.insert(crate::grabber::normalize_url_for_dedup(&m.url));
+                            if let Some(resolved) = m.resolved_url {
+                                urls.insert(crate::grabber::normalize_url_for_dedup(&resolved));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(urls)
         })
         .await
     }

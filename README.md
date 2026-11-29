@@ -26,16 +26,16 @@
 Download the latest prebuilt binaries and installers from the [Releases](https://github.com/x7ssss/winchr/releases/latest) page. Every tagged release includes `SHA256SUMS.txt` and Sigstore SLSA build provenance (`gh attestation verify`).
 
 ### Windows (x64)
-1. Download `winchr_0.3.1_x64-setup.exe` (or `winchr_0.3.1_x64_en-US.msi` / portable `winchr-cli-0.3.1-windows-x64.zip`).
+1. Download `winchr_0.3.2_x64-setup.exe` (or `winchr_0.3.2_x64_en-US.msi` / portable `winchr-cli-0.3.2-windows-x64.zip`).
 2. Run the installer to launch the Tauri desktop app and background daemon.
 3. Optional: place `7z.exe`, `yt-dlp.exe`, `ffmpeg.exe`, or `looker.exe` in your `PATH` (or configure custom paths in **Settings**).
 
 ### Linux (x64)
-1. Download `winchr_0.3.1_amd64.AppImage` or `winchr_0.3.1_amd64.deb` for desktop use, or `winchr-cli-0.3.1-linux-x64.tar.gz` for headless CLI/daemon environments.
+1. Download `winchr_0.3.2_amd64.AppImage` or `winchr_0.3.2_amd64.deb` for desktop use, or `winchr-cli-0.3.2-linux-x64.tar.gz` for headless CLI/daemon environments.
 2. For the AppImage, make it executable and run:
    ```bash
-   chmod +x winchr_0.3.1_amd64.AppImage
-   ./winchr_0.3.1_amd64.AppImage
+   chmod +x winchr_0.3.2_amd64.AppImage
+   ./winchr_0.3.2_amd64.AppImage
    ```
 3. Optional: install `p7zip-full` (`7z`), `unrar`, `yt-dlp`, `ffmpeg`, and `looker` on your `PATH`.
 

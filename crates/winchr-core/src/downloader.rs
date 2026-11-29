@@ -274,6 +274,22 @@ pub struct CoreEngine {
     folder_watch_cancel: CancellationToken,
     folder_watch_notify: Arc<Notify>,
     folder_watch_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    in_flight_grabs: Arc<StdMutex<HashSet<String>>>,
+}
+
+struct InFlightGrabGuard {
+    slot: Arc<StdMutex<HashSet<String>>>,
+    urls: Vec<String>,
+}
+
+impl Drop for InFlightGrabGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            for url in &self.urls {
+                guard.remove(url);
+            }
+        }
+    }
 }
 
 impl CoreEngine {
@@ -306,6 +322,7 @@ impl CoreEngine {
 
         let client = reqwest::Client::builder()
             .user_agent("winchr/0.1")
+            .redirect(reqwest::redirect::Policy::limited(10))
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Duration::from_secs(30))
             .build()?;
@@ -347,7 +364,23 @@ impl CoreEngine {
             folder_watch_cancel: CancellationToken::new(),
             folder_watch_notify: Arc::new(Notify::new()),
             folder_watch_handle: StdMutex::new(None),
+            in_flight_grabs: Arc::new(StdMutex::new(HashSet::new())),
         })
+    }
+
+    /// Returns only the URLs whose normalized form is neither already staged in LinkGrabber
+    /// (`grabbed`, `offline`, or `debrid_failed`) nor currently in-flight for staging.
+    pub async fn filter_unstaged_linkgrabber_urls(
+        &self,
+        urls: Vec<String>,
+    ) -> CoreResult<Vec<String>> {
+        let mut existing = self.db.list_linkgrabber_urls(true).await?;
+        if let Ok(guard) = self.in_flight_grabs.lock() {
+            for url in guard.iter() {
+                existing.insert(url.clone());
+            }
+        }
+        Ok(grabber::filter_duplicate_urls(urls, &existing))
     }
 
     pub fn start_folder_watch(self: &Arc<Self>) {
@@ -866,6 +899,41 @@ impl CoreEngine {
         }
 
         let stored_settings = self.db.get_stored_settings().await?;
+        let mut existing = self.db.list_linkgrabber_urls(!auto_start).await?;
+        let (deduped_urls, _in_flight_guard) = {
+            let mut guard = self
+                .in_flight_grabs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for url in guard.iter() {
+                existing.insert(url.clone());
+            }
+            let filtered = grabber::filter_duplicate_urls(cleaned_urls, &existing);
+            let mut claimed = Vec::with_capacity(filtered.len());
+            for url in &filtered {
+                let norm = grabber::normalize_url_for_dedup(url);
+                if guard.insert(norm.clone()) {
+                    claimed.push(norm);
+                }
+            }
+            (
+                filtered,
+                InFlightGrabGuard {
+                    slot: Arc::clone(&self.in_flight_grabs),
+                    urls: claimed,
+                },
+            )
+        };
+
+        if deduped_urls.is_empty() {
+            let default_dir = stored_settings
+                .download_dir
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.config.default_save_dir.clone());
+            return Ok(noop_dedup_package(package_name, save_dir, &default_dir));
+        }
+
         let media_opts = MediaProbeOptions {
             force_media: media,
             ytdlp_path: stored_settings.ytdlp_path.clone(),
@@ -875,7 +943,7 @@ impl CoreEngine {
 
         let mut magnet_urls = Vec::new();
         let mut regular_urls = Vec::new();
-        for url in cleaned_urls {
+        for url in deduped_urls {
             if is_magnet_url(&url) {
                 magnet_urls.push(url);
             } else {
@@ -1070,6 +1138,26 @@ impl CoreEngine {
             .clone()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.config.default_save_dir.clone());
+
+        let existing = self.db.list_linkgrabber_urls(!auto_start).await?;
+        let mut seen_resolved = HashSet::new();
+        probed.retain(|item| {
+            let norm_url = grabber::normalize_url_for_dedup(&item.url);
+            let norm_src = item
+                .source_url
+                .as_deref()
+                .map(grabber::normalize_url_for_dedup);
+            if existing.contains(&norm_url)
+                || norm_src.as_deref().is_some_and(|s| existing.contains(s))
+            {
+                return false;
+            }
+            seen_resolved.insert(norm_url)
+        });
+
+        if probed.is_empty() {
+            return Ok(noop_dedup_package(package_name, save_dir, &default_dir));
+        }
 
         let initial_pkg_name = grabber::derive_package_name(&probed, package_name.as_deref());
         let base_save_dir = save_dir
@@ -3604,6 +3692,35 @@ fn resolved_torrent_files_to_probed(files: Vec<ResolvedTorrentFile>) -> Vec<Prob
         .collect()
 }
 
+fn noop_dedup_package(
+    package_name: Option<String>,
+    save_dir: Option<String>,
+    default_dir: &Path,
+) -> PackageWithDownloads {
+    let pkg_name = package_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Already in LinkGrabber")
+        .to_string();
+    let resolved_save_dir = save_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_dir.to_path_buf());
+    PackageWithDownloads {
+        package: Package {
+            id: Uuid::new_v4().to_string(),
+            name: pkg_name,
+            save_dir: resolved_save_dir.to_string_lossy().into_owned(),
+            created_at: unix_timestamp_secs(),
+            explicit_passwords: Vec::new(),
+        },
+        downloads: Vec::new(),
+    }
+}
+
 fn mask_secret_hint(secret: &str) -> String {
     let tail: Vec<char> = secret.chars().rev().take(4).collect();
     if tail.len() < 4 {
@@ -4412,5 +4529,229 @@ return {{
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn grab_urls_deduplicates_already_staged_linkgrabber_urls() {
+        let tmp = TempCoreDir::new("dedup_grabber");
+        let online_hits = Arc::new(AtomicU64::new(0));
+        let online_hits_clone = Arc::clone(&online_hits);
+
+        let app = Router::new()
+            .route(
+                "/asset.bin",
+                any(move |method: Method| {
+                    let hits = Arc::clone(&online_hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, "11")
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .body(if method == Method::HEAD {
+                                Body::empty()
+                            } else {
+                                Body::from("asset-bytes")
+                            })
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/missing.bin",
+                any(|| async {
+                    Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: tmp.0.join("dl"),
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        // 1. Initial grab (plus intra-batch normalized duplicate) stages only once.
+        let url_first = format!("http://{addr}/asset.bin#frag1");
+        let url_variant = format!("HTTP://{}/asset.bin#frag2", addr);
+        let offline_url = format!("http://{addr}/missing.bin");
+
+        let first = engine
+            .grab_urls(
+                vec![url_first.clone(), url_variant.clone(), offline_url.clone()],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.downloads.len(), 2);
+        let hits_after_first = online_hits.load(Ordering::Relaxed);
+        assert_eq!(hits_after_first, 1);
+
+        // 2. Repeated grab + clipboard filter skip both the staged online and offline URLs without re-probing.
+        let filtered = engine
+            .filter_unstaged_linkgrabber_urls(vec![url_variant.clone(), offline_url.clone()])
+            .await
+            .unwrap();
+        assert!(filtered.is_empty());
+
+        let repeat = engine
+            .grab_urls(
+                vec![url_variant.clone(), offline_url.clone()],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(repeat.downloads.is_empty());
+        assert_eq!(
+            online_hits.load(Ordering::Relaxed),
+            hits_after_first,
+            "duplicate URLs already staged in LinkGrabber must not trigger network probes"
+        );
+        assert_eq!(engine.list_packages().await.unwrap().len(), 1);
+
+        // 3. Once the staged download starts (leaves LinkGrabber for Downloads), it may be grabbed again later.
+        let online_dl_id = first
+            .downloads
+            .iter()
+            .find(|d| d.status == DownloadStatus::Grabbed)
+            .unwrap()
+            .id
+            .clone();
+        engine.remove_download(&online_dl_id).await.unwrap();
+
+        let regrab = engine
+            .grab_urls(vec![url_first], None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(regrab.downloads.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn redirect_during_probe_and_download_succeeds() {
+        let tmp = TempCoreDir::new("redirect_dl");
+        let payload = b"redirected-release-payload".to_vec();
+        let payload_len = payload.len();
+
+        let app = Router::new()
+            .route(
+                "/releases/download/v1.0/tool.exe",
+                any(move || async move {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, "/objects/winchr_setup.exe")
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/objects/winchr_setup.exe",
+                any(move |method: Method, headers: HeaderMap| {
+                    let body_bytes = payload.clone();
+                    async move {
+                        if method == Method::HEAD {
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_LENGTH, payload_len.to_string())
+                                .body(Body::empty())
+                                .unwrap();
+                        }
+                        if let Some(range_val) =
+                            headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                        {
+                            let spec = range_val.strip_prefix("bytes=").unwrap_or("");
+                            if let Some((s, e)) = spec.split_once('-') {
+                                let start: usize = s.parse().unwrap_or(0);
+                                let end: usize = if e.is_empty() {
+                                    payload_len - 1
+                                } else {
+                                    e.parse::<usize>().unwrap_or(payload_len - 1)
+                                }
+                                .min(payload_len - 1);
+                                let slice = body_bytes[start..=end].to_vec();
+                                let slice_len = slice.len();
+                                return Response::builder()
+                                    .status(StatusCode::PARTIAL_CONTENT)
+                                    .header(
+                                        header::CONTENT_RANGE,
+                                        format!("bytes {start}-{end}/{payload_len}"),
+                                    )
+                                    .header(header::CONTENT_LENGTH, slice_len.to_string())
+                                    .body(Body::from(slice))
+                                    .unwrap();
+                            }
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, payload_len.to_string())
+                            .body(Body::from(body_bytes))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let save_dir = tmp.0.join("dl");
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: save_dir.clone(),
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        let mut rx = engine.subscribe();
+        let pkg = engine
+            .grab_urls(
+                vec![format!("http://{addr}/releases/download/v1.0/tool.exe")],
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pkg.downloads.len(), 1);
+        assert_eq!(pkg.downloads[0].filename, "winchr_setup.exe");
+        assert!(pkg.downloads[0].supports_range);
+        assert_eq!(pkg.downloads[0].total_bytes, Some(payload_len as u64));
+
+        let dl_id = pkg.downloads[0].id.clone();
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for redirected download"),
+                ev = rx.recv() => {
+                    if let Ok(ev) = ev {
+                        if ev.download_id == dl_id && ev.status == DownloadStatus::Completed {
+                            break;
+                        } else if ev.download_id == dl_id && ev.status == DownloadStatus::Failed {
+                            panic!("redirected download failed: {:?}", ev.error);
+                        }
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            std::fs::read(save_dir.join("winchr_setup.exe")).unwrap(),
+            b"redirected-release-payload"
+        );
     }
 }

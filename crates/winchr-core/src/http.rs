@@ -18,6 +18,8 @@ use crate::cookies::CookieJar;
 use crate::error::{CoreError, CoreResult};
 use crate::proxy::{redact_proxy_urls_in_text, ProxyPool};
 
+const MAX_REDIRECT_HOPS: usize = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsProfile {
@@ -199,6 +201,7 @@ impl HttpClient {
         })?;
         let built = reqwest::Client::builder()
             .user_agent("winchr/0.1")
+            .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECT_HOPS))
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Duration::from_secs(30))
             .proxy(proxy)
@@ -644,6 +647,7 @@ fn wreq_emulation_for_profile(profile: TlsProfile) -> wreq_util::Emulation {
 fn build_wreq_client(profile: TlsProfile, proxy: Option<wreq::Proxy>) -> CoreResult<wreq::Client> {
     let mut builder = wreq::Client::builder()
         .emulation(wreq_emulation_for_profile(profile))
+        .redirect(wreq::redirect::Policy::limited(MAX_REDIRECT_HOPS))
         .connect_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(30));
     if let Some(p) = proxy {
@@ -1107,6 +1111,101 @@ mod tests {
                 .get("content-range")
                 .and_then(|v| v.to_str().ok()),
             Some("bytes 0-0/104857600")
+        );
+    }
+
+    #[cfg(feature = "browser-tls")]
+    #[tokio::test]
+    async fn browser_tls_follows_redirect_statuses_and_updates_final_url() {
+        let app = Router::new()
+            .route(
+                "/hop-301",
+                any(|| async {
+                    (
+                        axum::http::StatusCode::MOVED_PERMANENTLY,
+                        [(axum::http::header::LOCATION, "/hop-302")],
+                    )
+                }),
+            )
+            .route(
+                "/hop-302",
+                any(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/hop-303")],
+                    )
+                }),
+            )
+            .route(
+                "/hop-303",
+                any(|| async {
+                    (
+                        axum::http::StatusCode::SEE_OTHER,
+                        [(axum::http::header::LOCATION, "/hop-307")],
+                    )
+                }),
+            )
+            .route(
+                "/hop-307",
+                any(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/hop-308")],
+                    )
+                }),
+            )
+            .route(
+                "/hop-308",
+                any(|| async {
+                    (
+                        axum::http::StatusCode::PERMANENT_REDIRECT,
+                        [(axum::http::header::LOCATION, "/cdn/final_release.exe")],
+                    )
+                }),
+            )
+            .route(
+                "/cdn/final_release.exe",
+                any(|headers: AxumHeaderMap| async move {
+                    if headers.contains_key("range") {
+                        (
+                            axum::http::StatusCode::PARTIAL_CONTENT,
+                            [("content-range", "bytes 0-0/4096")],
+                            "X",
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            [("content-length", "4096")],
+                            "X",
+                        )
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = HttpClient::new(
+            reqwest::Client::new(),
+            Arc::new(CookieJar::default()),
+            TlsProfile::Chrome,
+        )
+        .unwrap();
+
+        let resp = client
+            .get(Url::parse(&format!("http://{addr}/hop-301")).unwrap())
+            .header("Range", "bytes=0-0")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.final_url().path(), "/cdn/final_release.exe");
+        assert_eq!(
+            resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-0/4096")
         );
     }
 }

@@ -338,8 +338,22 @@ fn spawn_clipboard_watcher(
                             let client = http_client.clone();
                             let endpoint = grab_endpoint.clone();
                             let token = api_token.clone();
+                            let eng = Arc::clone(&engine);
                             rt_handle.spawn(async move {
-                                let payload = serde_json::json!({ "urls": urls });
+                                let pending_urls = match eng
+                                    .filter_unstaged_linkgrabber_urls(urls)
+                                    .await
+                                {
+                                    Ok(filtered) => filtered,
+                                    Err(err) => {
+                                        warn!("clipboard watcher duplicate check failed: {err}");
+                                        return;
+                                    }
+                                };
+                                if pending_urls.is_empty() {
+                                    return;
+                                }
+                                let payload = serde_json::json!({ "urls": pending_urls });
                                 if let Err(err) = client
                                     .post(&endpoint)
                                     .bearer_auth(&token)
@@ -376,7 +390,7 @@ pub(crate) fn extract_http_urls(text: &str) -> Vec<String> {
                 || parsed.scheme() == "https"
                 || winchr_core::is_magnet_url(trimmed);
             if is_supported {
-                let canonical = parsed.to_string();
+                let canonical = winchr_core::normalize_url_for_dedup(trimmed);
                 if seen.insert(canonical.clone()) {
                     out.push(canonical);
                 }
@@ -431,5 +445,65 @@ mod tests {
             Some("0"),
             true
         ));
+    }
+
+    #[tokio::test]
+    async fn clipboard_watcher_skips_urls_already_in_linkgrabber_and_normalizes_fragments() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("winchr_tauri_clip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: dir.join("winchr.db"),
+            default_save_dir: dir.join("dl"),
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        // Duplicate normalized forms inside one clipboard payload collapse before grabbing
+        let extracted = extract_http_urls(
+            "HTTPS://example.org:443/pkg.zip#top\nhttps://example.org/pkg.zip\nhttps://example.org/new.zip",
+        );
+        assert_eq!(
+            extracted,
+            vec![
+                "https://example.org/pkg.zip".to_string(),
+                "https://example.org/new.zip".to_string(),
+            ]
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let staged_url = format!("http://{addr}/pkg.zip");
+        let fresh_url = format!("http://{addr}/other.zip");
+        engine
+            .grab_urls(vec![staged_url.clone()], None, None, false)
+            .await
+            .unwrap();
+
+        let pending = engine
+            .filter_unstaged_linkgrabber_urls(extract_http_urls(&format!(
+                "HTTP://{}/pkg.zip#again\n{}",
+                addr, fresh_url
+            )))
+            .await
+            .unwrap();
+        assert_eq!(pending, vec![fresh_url]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

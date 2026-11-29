@@ -820,6 +820,45 @@
       color: var(--muted);
     }
 
+    #tools-list {
+      max-height: 200px;
+    }
+
+    .tool-status-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .tool-get-link {
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 3px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 500;
+      text-decoration: none;
+      white-space: nowrap;
+      outline: none;
+    }
+
+    .tool-get-link:hover {
+      border-color: var(--accent);
+      background: var(--panel-hover);
+      color: var(--text);
+    }
+
+    .tool-get-link:focus-visible {
+      outline: 1px solid var(--accent);
+      outline-offset: 1px;
+    }
+
     .status-disabled {
       color: var(--muted);
     }
@@ -2585,11 +2624,31 @@
       function renderToolsList(tools) {
         el.toolsList.textContent = "";
         const entries = [
-          { label: "7z", value: tools && tools["7z"] },
-          { label: "unrar", value: tools && tools.unrar },
-          { label: "yt-dlp", value: tools && tools["yt-dlp"] },
-          { label: "ffmpeg", value: tools && tools.ffmpeg },
-          { label: "looker (MEGA.nz)", value: tools && tools.looker },
+          {
+            label: "7z",
+            value: tools && tools["7z"],
+            url: "https://www.7-zip.org/download.html",
+          },
+          {
+            label: "unrar",
+            value: tools && tools.unrar,
+            url: "https://www.rarlab.com/rar_add.htm",
+          },
+          {
+            label: "yt-dlp",
+            value: tools && tools["yt-dlp"],
+            url: "https://github.com/yt-dlp/yt-dlp/releases/latest",
+          },
+          {
+            label: "ffmpeg",
+            value: tools && tools.ffmpeg,
+            url: "https://ffmpeg.org/download.html",
+          },
+          {
+            label: "looker (MEGA.nz)",
+            value: tools && tools.looker,
+            url: "https://github.com/x7ssss/looker/releases/latest",
+          },
         ];
         for (const entry of entries) {
           const row = document.createElement("div");
@@ -2597,14 +2656,27 @@
           const name = document.createElement("span");
           name.className = "sub-list-main mono-num";
           name.textContent = entry.label;
+          const right = document.createElement("div");
+          right.className = "tool-status-group";
           const status = document.createElement("span");
           status.className = "sub-list-meta mono-num " + (entry.value ? "tool-status-found" : "tool-status-missing");
           status.textContent = entry.value || "Not detected";
           if (entry.value) {
             status.title = entry.value;
           }
+          right.appendChild(status);
+          if (!entry.value && entry.url) {
+            const link = document.createElement("a");
+            link.className = "tool-get-link";
+            link.href = entry.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = "Get ->";
+            link.title = entry.url;
+            right.appendChild(link);
+          }
           row.appendChild(name);
-          row.appendChild(status);
+          row.appendChild(right);
           el.toolsList.appendChild(row);
         }
       }
