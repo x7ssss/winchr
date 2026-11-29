@@ -121,3 +121,7 @@ winchr/
 - [2026-11-29] v0.1.0 CI release build fixes:
   - Updated [crates/winchr-core/src/http.rs](crates/winchr-core/src/http.rs): changed `build_wreq_client` parameter from `wreq_util::Emulation` to `wreq_util::Profile` to match `wreq_util::Emulation::Chrome149` / `Firefox151` / `Safari26_4` (`wreq-util 0.2`).
   - Updated [Dockerfile](Dockerfile): installed `g++` and `git` in the builder stage so `btls-sys` can initialize and compile BoringSSL when building `--features browser-tls`.
+- [2026-11-29] v0.1.0 CI Docker & release artifact fixes:
+  - Updated [Dockerfile](Dockerfile): added `build-essential` to the builder stage `apt-get install` list so `make` is available for CMake (`Unix Makefiles`) when compiling BoringSSL (`btls-sys`).
+  - Updated [.github/workflows/release.yml](.github/workflows/release.yml): added `pattern: '*-x64'` to `actions/download-artifact@v4` in `Attest & Publish Release` so only `cli-*` and `desktop-*` artifacts are downloaded and `.dockerbuild` artifacts are ignored.
+  - Validation: verified `.github/workflows/release.yml` YAML syntax with Python `yaml.safe_load` and ran `cargo check --workspace`.
