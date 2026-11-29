@@ -7,11 +7,11 @@ pub enum CoreError {
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
 
-    #[error("http error: {0}")]
+    #[error("http error: {}", crate::http::format_error_chain(.0))]
     Http(#[from] reqwest::Error),
 
     #[cfg(feature = "browser-tls")]
-    #[error("http error: {0}")]
+    #[error("http error: {}", crate::http::format_error_chain(.0))]
     Wreq(#[from] wreq::Error),
 
     #[error("io error: {0}")]

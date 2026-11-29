@@ -490,13 +490,25 @@ async fn probe_http_direct(
                 );
             }
 
+            let err_msg = match head_error {
+                Some(head_err) => {
+                    let get_err = e.to_string();
+                    if head_err == get_err {
+                        get_err
+                    } else {
+                        format!("{head_err}; GET fallback: {get_err}")
+                    }
+                }
+                None => e.to_string(),
+            };
+
             make_probed(
                 parsed.to_string(),
                 fallback_filename_from_url(parsed),
                 None,
                 false,
                 false,
-                head_error.or_else(|| Some(e.to_string())),
+                Some(err_msg),
             )
         }
     }

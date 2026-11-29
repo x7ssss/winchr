@@ -58,7 +58,7 @@ Every tagged release includes `SHA256SUMS.txt` and Sigstore SLSA build provenanc
 sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # Verify SLSA provenance for a downloaded binary, installer, or extension bundle
-gh attestation verify winchr-cli-0.3.0-linux-x64.tar.gz -R x7ssss/winchr
+gh attestation verify winchr-cli-0.3.1-linux-x64.tar.gz -R x7ssss/winchr
 gh attestation verify winchr-extension-mv3.zip -R x7ssss/winchr
 
 # Verify SLSA provenance for the GHCR container image (by digest)

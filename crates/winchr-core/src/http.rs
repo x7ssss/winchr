@@ -67,6 +67,22 @@ pub fn is_browser_tls_compiled() -> bool {
     cfg!(feature = "browser-tls")
 }
 
+pub fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut chain = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        let part = source.to_string();
+        if !part.is_empty() && chain != part && !chain.ends_with(&format!(": {part}")) {
+            if !chain.is_empty() {
+                chain.push_str(": ");
+            }
+            chain.push_str(&part);
+        }
+        current = source.source();
+    }
+    chain
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
@@ -118,9 +134,9 @@ impl HttpClient {
     ) -> CoreResult<Self> {
         #[cfg(feature = "browser-tls")]
         let (chrome, firefox, safari) = (
-            build_wreq_client(wreq_util::Emulation::Chrome149)?,
-            build_wreq_client(wreq_util::Emulation::Firefox151)?,
-            build_wreq_client(wreq_util::Emulation::Safari26_4)?,
+            build_wreq_client(TlsProfile::Chrome, None)?,
+            build_wreq_client(TlsProfile::Firefox, None)?,
+            build_wreq_client(TlsProfile::Safari, None)?,
         );
 
         Ok(Self {
@@ -176,7 +192,10 @@ impl HttpClient {
             }
         }
         let proxy = reqwest::Proxy::all(proxy_url).map_err(|e| {
-            CoreError::InvalidInput(redact_proxy_urls_in_text(&format!("invalid proxy: {e}")))
+            CoreError::InvalidInput(redact_proxy_urls_in_text(&format!(
+                "invalid proxy: {}",
+                format_error_chain(&e)
+            )))
         })?;
         let built = reqwest::Client::builder()
             .user_agent("winchr/0.1")
@@ -186,7 +205,8 @@ impl HttpClient {
             .build()
             .map_err(|e| {
                 CoreError::Protocol(redact_proxy_urls_in_text(&format!(
-                    "failed building proxy client: {e}"
+                    "failed building proxy client: {}",
+                    format_error_chain(&e)
                 )))
             })?;
         if let Ok(mut guard) = self.inner.proxy_reqwest_clients.write() {
@@ -207,26 +227,17 @@ impl HttpClient {
                 return Ok(cached.clone());
             }
         }
-        let emulation = match profile {
-            TlsProfile::Chrome => wreq_util::Emulation::Chrome149,
-            TlsProfile::Firefox => wreq_util::Emulation::Firefox151,
-            TlsProfile::Safari => wreq_util::Emulation::Safari26_4,
-            TlsProfile::Standard => unreachable!(),
-        };
         let proxy = wreq::Proxy::all(proxy_url).map_err(|e| {
-            CoreError::InvalidInput(redact_proxy_urls_in_text(&format!("invalid proxy: {e}")))
+            CoreError::InvalidInput(redact_proxy_urls_in_text(&format!(
+                "invalid proxy: {}",
+                format_error_chain(&e)
+            )))
         })?;
-        let built = wreq::Client::builder()
-            .emulation(emulation)
-            .connect_timeout(Duration::from_secs(15))
-            .tcp_keepalive(Duration::from_secs(30))
-            .proxy(proxy)
-            .build()
-            .map_err(|e| {
-                CoreError::Protocol(redact_proxy_urls_in_text(&format!(
-                    "failed building TLS proxy client: {e}"
-                )))
-            })?;
+        let built = build_wreq_client(profile, Some(proxy)).map_err(|e| {
+            CoreError::Protocol(redact_proxy_urls_in_text(&format!(
+                "failed building TLS proxy client: {e}"
+            )))
+        })?;
         if let Ok(mut guard) = self.inner.proxy_wreq_clients.write() {
             guard.insert(key, built.clone());
         }
@@ -469,6 +480,20 @@ impl<'a> HttpRequestBuilder<'a> {
             .await
     }
 
+    async fn send_standard(
+        &self,
+        proxy_url: Option<&str>,
+        url: Url,
+        header_map: HeaderMap,
+        body: Option<Vec<u8>>,
+    ) -> CoreResult<HttpResponse> {
+        let client = match proxy_url {
+            Some(p) => self.client.reqwest_client_for_proxy(p)?,
+            None => self.client.inner.standard.clone(),
+        };
+        send_reqwest(&client, self.method, url, header_map, body, self.timeout).await
+    }
+
     async fn send_once(
         &self,
         proxy_url: Option<&str>,
@@ -477,48 +502,69 @@ impl<'a> HttpRequestBuilder<'a> {
         body: Option<Vec<u8>>,
     ) -> CoreResult<HttpResponse> {
         match self.client.effective_profile() {
-            TlsProfile::Standard => {
-                let client = match proxy_url {
-                    Some(p) => self.client.reqwest_client_for_proxy(p)?,
-                    None => self.client.inner.standard.clone(),
-                };
-                send_reqwest(&client, self.method, url, header_map, body, self.timeout).await
-            }
+            TlsProfile::Standard => self.send_standard(proxy_url, url, header_map, body).await,
             #[cfg(feature = "browser-tls")]
             profile => {
-                if let Some(p) = proxy_url {
-                    let wreq_client = self.client.wreq_client_for_proxy(profile, p)?;
-                    send_wreq(
-                        &wreq_client,
-                        self.method,
-                        url,
-                        header_map,
-                        body,
-                        self.timeout,
-                    )
-                    .await
-                } else {
-                    let wreq_client = match profile {
-                        TlsProfile::Chrome => &self.client.inner.chrome,
-                        TlsProfile::Firefox => &self.client.inner.firefox,
-                        TlsProfile::Safari => &self.client.inner.safari,
+                let wreq_client = match proxy_url {
+                    Some(p) => self.client.wreq_client_for_proxy(profile, p)?,
+                    None => match profile {
+                        TlsProfile::Chrome => self.client.inner.chrome.clone(),
+                        TlsProfile::Firefox => self.client.inner.firefox.clone(),
+                        TlsProfile::Safari => self.client.inner.safari.clone(),
                         TlsProfile::Standard => unreachable!(),
-                    };
-                    send_wreq(
-                        wreq_client,
-                        self.method,
-                        url,
-                        header_map,
-                        body,
-                        self.timeout,
-                    )
-                    .await
+                    },
+                };
+                let has_body = body.is_some();
+                let res = send_wreq(
+                    &wreq_client,
+                    self.method,
+                    url.clone(),
+                    header_map.clone(),
+                    body.clone(),
+                    self.timeout,
+                )
+                .await;
+
+                match res {
+                    Ok(resp) => Ok(resp),
+                    Err(CoreError::Wreq(wreq_err))
+                        if should_fallback_to_standard(&wreq_err, self.method, has_body) =>
+                    {
+                        tracing::debug!(
+                            "wreq {} transport error ({}); retrying via standard TLS client",
+                            profile.as_str(),
+                            format_error_chain(&wreq_err)
+                        );
+                        match self.send_standard(proxy_url, url, header_map, body).await {
+                            Ok(resp) => Ok(resp),
+                            Err(_) => Err(CoreError::Wreq(wreq_err)),
+                        }
+                    }
+                    Err(other) => Err(other),
                 }
             }
             #[cfg(not(feature = "browser-tls"))]
             _ => unreachable!("effective_profile returns Standard when browser-tls is disabled"),
         }
     }
+}
+
+#[cfg(feature = "browser-tls")]
+fn should_fallback_to_standard(err: &wreq::Error, method: HttpMethod, has_body: bool) -> bool {
+    if err.is_timeout()
+        || err.is_dns()
+        || err.is_proxy_connect()
+        || err.is_builder()
+        || err.is_redirect()
+    {
+        return false;
+    }
+    if err.is_connect() || err.is_tls() {
+        return true;
+    }
+    // Servers with anti-hotlink browser-UA blocks (e.g. nginx 444) close the connection
+    // before replying; retry idempotent bodyless reads with the standard client.
+    err.is_request() && !has_body && matches!(method, HttpMethod::Get | HttpMethod::Head)
 }
 
 fn is_retryable_proxy_status(status: StatusCode) -> bool {
@@ -529,7 +575,9 @@ fn is_retryable_proxy_error(err: &CoreError) -> bool {
     match err {
         CoreError::Http(e) => e.is_connect() || e.is_timeout() || e.is_request(),
         #[cfg(feature = "browser-tls")]
-        CoreError::Wreq(e) => e.is_connect() || e.is_timeout() || e.is_request(),
+        CoreError::Wreq(e) => {
+            e.is_connect() || e.is_proxy_connect() || e.is_timeout() || e.is_request()
+        }
         _ => false,
     }
 }
@@ -567,13 +615,41 @@ async fn send_reqwest(
 }
 
 #[cfg(feature = "browser-tls")]
-fn build_wreq_client(emulation: wreq_util::Profile) -> CoreResult<wreq::Client> {
-    wreq::Client::builder()
-        .emulation(emulation)
-        .connect_timeout(Duration::from_secs(15))
-        .tcp_keepalive(Duration::from_secs(30))
+fn host_emulation_platform() -> wreq_util::Platform {
+    if cfg!(target_os = "windows") {
+        wreq_util::Platform::Windows
+    } else if cfg!(target_os = "linux") {
+        wreq_util::Platform::Linux
+    } else {
+        wreq_util::Platform::MacOS
+    }
+}
+
+#[cfg(feature = "browser-tls")]
+fn wreq_emulation_for_profile(profile: TlsProfile) -> wreq_util::Emulation {
+    let platform = host_emulation_platform();
+    let (p, plat) = match profile {
+        TlsProfile::Chrome => (wreq_util::Profile::Chrome149, platform),
+        TlsProfile::Firefox => (wreq_util::Profile::Firefox151, platform),
+        TlsProfile::Safari => (wreq_util::Profile::Safari26_4, wreq_util::Platform::MacOS),
+        TlsProfile::Standard => unreachable!("Standard profile uses reqwest, not wreq"),
+    };
+    wreq_util::Emulation::builder()
+        .profile(p)
+        .platform(plat)
         .build()
-        .map_err(CoreError::from)
+}
+
+#[cfg(feature = "browser-tls")]
+fn build_wreq_client(profile: TlsProfile, proxy: Option<wreq::Proxy>) -> CoreResult<wreq::Client> {
+    let mut builder = wreq::Client::builder()
+        .emulation(wreq_emulation_for_profile(profile))
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30));
+    if let Some(p) = proxy {
+        builder = builder.proxy(p);
+    }
+    builder.build().map_err(CoreError::from)
 }
 
 #[cfg(feature = "browser-tls")]
@@ -937,5 +1013,100 @@ mod tests {
         assert!(err.contains("cooldown"));
         assert!(!err.contains("secretUser"));
         assert!(!err.contains("secretPass"));
+    }
+
+    #[test]
+    fn format_error_chain_walks_full_source_chain_without_duplication() {
+        #[derive(Debug)]
+        struct ChainErr {
+            msg: String,
+            inner: Option<Box<dyn std::error::Error + Send + Sync>>,
+        }
+
+        impl std::fmt::Display for ChainErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.msg)
+            }
+        }
+
+        impl std::error::Error for ChainErr {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.inner
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let leaf = ChainErr {
+            msg: "connection closed before message completed".to_string(),
+            inner: None,
+        };
+        let middle = ChainErr {
+            msg: "client error (SendRequest)".to_string(),
+            inner: Some(Box::new(leaf)),
+        };
+        // Mimics wreq::Error Display embedding its immediate source ("client error (SendRequest)")
+        let outer = ChainErr {
+            msg: "error sending request for uri (https://example.invalid/100MB.bin): client error (SendRequest)"
+                .to_string(),
+            inner: Some(Box::new(middle)),
+        };
+
+        let formatted = format_error_chain(&outer);
+        assert_eq!(
+            formatted,
+            "error sending request for uri (https://example.invalid/100MB.bin): client error (SendRequest): connection closed before message completed"
+        );
+    }
+
+    #[cfg(feature = "browser-tls")]
+    #[tokio::test]
+    async fn browser_tls_falls_back_to_standard_when_server_drops_browser_ua() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.contains("user-agent: mozilla/") {
+                        // Simulate anti-hotlink server abruptly dropping browser UAs (nginx 444)
+                        drop(sock);
+                        return;
+                    }
+                    let resp = "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/104857600\r\nConnection: close\r\n\r\nX";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let standard = reqwest::Client::builder()
+            .user_agent("winchr/0.1")
+            .build()
+            .unwrap();
+        let client =
+            HttpClient::new(standard, Arc::new(CookieJar::default()), TlsProfile::Chrome).unwrap();
+
+        let resp = client
+            .get(Url::parse(&format!("http://{addr}/100MB.bin")).unwrap())
+            .header("Range", "bytes=0-0")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 0-0/104857600")
+        );
     }
 }
