@@ -17,6 +17,7 @@ session.token
 # Screenshots & temporary QA/test files
 *.png
 !src-tauri/icons/*.png
+!/logo.png
 *.tmp
 *.bak
 qa-*
