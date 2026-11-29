@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::debrid::{format_debrid_priority, DEFAULT_DEBRID_PRIORITY};
+use crate::debrid::{format_debrid_priority, normalize_debrid_id, DEFAULT_DEBRID_PRIORITY};
 use crate::error::{CoreError, CoreResult};
 use crate::hooks::{validate_hook_input, HookEntry, HookEvent, HookInput, HookType};
 use crate::http::TlsProfile;
+use crate::mirrors::extract_mirror_host;
 use crate::models::{
-    ChunkRecord, CookieRecord, Download, DownloadPriority, DownloadStatus, MediaFormatOption,
-    Package, PackageWithDownloads, PasswordEntry, SettingsUpdate, StoredSettings,
+    ChunkRecord, CookieRecord, DebridAccountInput, DebridAccountRecord, Download, DownloadPriority,
+    DownloadStatus, MediaFormatOption, MirrorEntry, Package, PackageWithDownloads, PasswordEntry,
+    SettingsUpdate, StoredSettings,
 };
 use crate::packagizer::{
     validate_rule_input, PackagizerRule, PackagizerRuleInput, RuleActions, RuleConditions,
@@ -68,7 +70,17 @@ impl Database {
                 auto_extract INTEGER NOT NULL DEFAULT 1,
                 priority TEXT NOT NULL DEFAULT 'normal',
                 disabled INTEGER NOT NULL DEFAULT 0,
+                mirror_urls_json TEXT,
                 FOREIGN KEY (package_id) REFERENCES packages(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS debrid_accounts (
+                id TEXT PRIMARY KEY,
+                provider TEXT NOT NULL UNIQUE,
+                api_key TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS packagizer_rules (
@@ -204,8 +216,8 @@ impl Database {
                         id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                        auto_extract, priority, disabled, mirror_urls_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 )?;
 
                 for dl in &downloads {
@@ -221,6 +233,14 @@ impl Database {
                     } else {
                         Some(
                             serde_json::to_string(&dl.media_formats)
+                                .map_err(|e| CoreError::InvalidInput(e.to_string()))?,
+                        )
+                    };
+                    let mirror_urls_json = if dl.mirrors.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            serde_json::to_string(&dl.mirrors)
                                 .map_err(|e| CoreError::InvalidInput(e.to_string()))?,
                         )
                     };
@@ -242,6 +262,7 @@ impl Database {
                         i64::from(dl.auto_extract),
                         dl.priority.as_str(),
                         i64::from(dl.disabled),
+                        mirror_urls_json,
                     ])?;
                 }
             }
@@ -280,7 +301,7 @@ impl Database {
                 "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled
+                        auto_extract, priority, disabled, mirror_urls_json
                  FROM downloads
                  ORDER BY created_at ASC",
             )?;
@@ -335,7 +356,7 @@ impl Database {
                 "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled
+                        auto_extract, priority, disabled, mirror_urls_json
                  FROM downloads
                  WHERE package_id = ?1
                  ORDER BY created_at ASC",
@@ -373,7 +394,7 @@ impl Database {
                 "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
                         status, supports_range, error, created_at, headers_json,
                         is_media, media_formats_json, selected_format,
-                        auto_extract, priority, disabled
+                        auto_extract, priority, disabled, mirror_urls_json
                  FROM downloads
                  WHERE package_id = ?1
                  ORDER BY created_at ASC",
@@ -398,7 +419,7 @@ impl Database {
                     "SELECT d.id, d.package_id, d.url, d.filename, d.total_bytes, d.downloaded_bytes,
                             d.status, d.supports_range, d.error, d.created_at, d.headers_json,
                             d.is_media, d.media_formats_json, d.selected_format,
-                            d.auto_extract, d.priority, d.disabled,
+                            d.auto_extract, d.priority, d.disabled, d.mirror_urls_json,
                             p.save_dir
                      FROM downloads d
                      JOIN packages p ON p.id = d.package_id
@@ -406,7 +427,7 @@ impl Database {
                     params![download_id],
                     |row| {
                         let dl = row_to_download(row)?;
-                        let save_dir: String = row.get(17)?;
+                        let save_dir: String = row.get(18)?;
                         Ok((dl, save_dir))
                     },
                 )
@@ -706,29 +727,21 @@ impl Database {
                 )?;
             }
 
-            if let Some(rd_key) = update.real_debrid_key {
-                let trimmed = rd_key.trim();
-                if trimmed.is_empty() {
-                    tx.execute("DELETE FROM settings WHERE key = 'real_debrid_key'", [])?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO settings (key, value) VALUES ('real_debrid_key', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![trimmed],
-                    )?;
-                }
-            }
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
 
-            if let Some(tb_key) = update.torbox_key {
-                let trimmed = tb_key.trim();
-                if trimmed.is_empty() {
-                    tx.execute("DELETE FROM settings WHERE key = 'torbox_key'", [])?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO settings (key, value) VALUES ('torbox_key', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![trimmed],
-                    )?;
+            for (provider, maybe_key) in [
+                ("real_debrid", update.real_debrid_key),
+                ("torbox", update.torbox_key),
+                ("alldebrid", update.alldebrid_key),
+                ("premiumize", update.premiumize_key),
+                ("offcloud", update.offcloud_key),
+                ("debrid_link", update.debrid_link_key),
+            ] {
+                if let Some(raw_key) = maybe_key {
+                    sync_setting_debrid_key(&tx, provider, &raw_key, now_secs)?;
                 }
             }
 
@@ -791,19 +804,6 @@ impl Database {
                 }
             }
 
-            if let Some(ad_key) = update.alldebrid_key {
-                let trimmed = ad_key.trim();
-                if trimmed.is_empty() {
-                    tx.execute("DELETE FROM settings WHERE key = 'alldebrid_key'", [])?;
-                } else {
-                    tx.execute(
-                        "INSERT INTO settings (key, value) VALUES ('alldebrid_key', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![trimmed],
-                    )?;
-                }
-            }
-
             if let Some(priority) = update.debrid_priority {
                 let normalized = format_debrid_priority(&priority);
                 tx.execute(
@@ -834,6 +834,32 @@ impl Database {
                     "INSERT INTO settings (key, value) VALUES ('tls_profile', ?1)
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     params![tls_profile.as_str()],
+                )?;
+            }
+
+            if let Some(watch_dir) = update.watch_dir {
+                let trimmed = watch_dir.trim();
+                if trimmed.is_empty() {
+                    tx.execute("DELETE FROM settings WHERE key = 'watch_dir'", [])?;
+                } else {
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES ('watch_dir', ?1)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![trimmed],
+                    )?;
+                }
+            }
+
+            if let Some(interval) = update.watch_interval_secs {
+                if interval == 0 {
+                    return Err(CoreError::InvalidInput(
+                        "watch_interval_secs must be at least 1".to_string(),
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES ('watch_interval_secs', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![interval.to_string()],
                 )?;
             }
 
@@ -978,6 +1004,578 @@ impl Database {
         })
         .await
     }
+
+    pub fn list_debrid_accounts_sync(&self) -> CoreResult<Vec<DebridAccountRecord>> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| CoreError::Task("database mutex poisoned".to_string()))?;
+        read_all_debrid_accounts(&guard)
+    }
+
+    pub async fn list_debrid_accounts(&self) -> CoreResult<Vec<DebridAccountRecord>> {
+        self.run_blocking(|conn| read_all_debrid_accounts(conn))
+            .await
+    }
+
+    pub async fn upsert_debrid_account(
+        &self,
+        input: DebridAccountInput,
+        now_secs: i64,
+    ) -> CoreResult<DebridAccountRecord> {
+        let canonical = normalize_debrid_id(&input.provider).ok_or_else(|| {
+            CoreError::InvalidInput(format!("unsupported debrid provider: {}", input.provider))
+        })?;
+        let trimmed_key = input.api_key.trim().to_string();
+        if trimmed_key.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "api_key cannot be empty".to_string(),
+            ));
+        }
+
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO debrid_accounts (id, provider, api_key, enabled, priority, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(provider) DO UPDATE SET
+                    api_key = excluded.api_key,
+                    enabled = excluded.enabled,
+                    priority = excluded.priority",
+                params![
+                    id,
+                    canonical,
+                    trimmed_key,
+                    i64::from(input.enabled),
+                    input.priority,
+                    now_secs,
+                ],
+            )?;
+
+            let setting_key = format!("{canonical}_key");
+            if input.enabled {
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![setting_key, trimmed_key],
+                )?;
+            } else {
+                tx.execute("DELETE FROM settings WHERE key = ?1", params![setting_key])?;
+            }
+
+            let record = tx.query_row(
+                "SELECT id, provider, api_key, enabled, priority, created_at
+                 FROM debrid_accounts WHERE provider = ?1",
+                params![canonical],
+                |row| {
+                    Ok(DebridAccountRecord {
+                        id: row.get(0)?,
+                        provider: row.get(1)?,
+                        api_key: row.get(2)?,
+                        enabled: row.get::<_, i64>(3)? != 0,
+                        priority: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
+                },
+            )?;
+            tx.commit()?;
+            Ok(record)
+        })
+        .await
+    }
+
+    pub async fn delete_debrid_account(&self, id: String) -> CoreResult<bool> {
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            let provider: Option<String> = tx
+                .query_row(
+                    "SELECT provider FROM debrid_accounts WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(provider) = provider else {
+                return Ok(false);
+            };
+            tx.execute("DELETE FROM debrid_accounts WHERE id = ?1", params![id])?;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![format!("{provider}_key")],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    pub async fn rotate_download_mirror(
+        &self,
+        download_id: String,
+        url: String,
+        total_bytes: Option<u64>,
+        supports_range: bool,
+        headers: Option<HashMap<String, String>>,
+        mirrors: Vec<MirrorEntry>,
+    ) -> CoreResult<()> {
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            let headers_json = headers
+                .as_ref()
+                .filter(|h| !h.is_empty())
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+            let mirror_urls_json = if mirrors.is_empty() {
+                None
+            } else {
+                Some(
+                    serde_json::to_string(&mirrors)
+                        .map_err(|e| CoreError::InvalidInput(e.to_string()))?,
+                )
+            };
+
+            let affected = tx.execute(
+                "UPDATE downloads
+                 SET url = ?2, total_bytes = ?3, supports_range = ?4, headers_json = ?5,
+                     mirror_urls_json = ?6, downloaded_bytes = 0, error = NULL
+                 WHERE id = ?1",
+                params![
+                    download_id,
+                    url,
+                    total_bytes.map(|v| v as i64),
+                    i64::from(supports_range),
+                    headers_json,
+                    mirror_urls_json,
+                ],
+            )?;
+            if affected == 0 {
+                return Err(CoreError::NotFound(format!(
+                    "download {download_id} not found"
+                )));
+            }
+            tx.execute(
+                "DELETE FROM chunks WHERE download_id = ?1",
+                params![download_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn merge_grab_mirrors(
+        &self,
+        download_ids: Vec<String>,
+    ) -> CoreResult<(Download, Vec<String>)> {
+        let mut unique_ids = Vec::new();
+        for id in download_ids {
+            let trimmed = id.trim().to_string();
+            if !trimmed.is_empty() && !unique_ids.contains(&trimmed) {
+                unique_ids.push(trimmed);
+            }
+        }
+        if unique_ids.len() < 2 {
+            return Err(CoreError::InvalidInput(
+                "at least two candidate download IDs are required to merge mirrors".to_string(),
+            ));
+        }
+
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            let mut candidates: Vec<Download> = Vec::with_capacity(unique_ids.len());
+            for id in &unique_ids {
+                let dl = fetch_download_by_id(&tx, id)?
+                    .ok_or_else(|| CoreError::NotFound(format!("download {id} not found")))?;
+                if !matches!(
+                    dl.status,
+                    DownloadStatus::Grabbed
+                        | DownloadStatus::Offline
+                        | DownloadStatus::DebridFailed
+                ) {
+                    return Err(CoreError::InvalidState(format!(
+                        "download {id} is not in LinkGrabber (status: {})",
+                        dl.status.as_str()
+                    )));
+                }
+                candidates.push(dl);
+            }
+
+            let target = candidates[0].clone();
+            let mut merged_mirrors: Vec<MirrorEntry> = Vec::new();
+            for cand in &candidates {
+                if cand.mirrors.is_empty() {
+                    let online = cand.status == DownloadStatus::Grabbed;
+                    let entry = MirrorEntry {
+                        url: cand.url.clone(),
+                        resolved_url: if online { Some(cand.url.clone()) } else { None },
+                        host: extract_mirror_host(&cand.url),
+                        filename: Some(cand.filename.clone()),
+                        total_bytes: cand.total_bytes,
+                        supports_range: cand.supports_range,
+                        online,
+                        error: cand.error.clone(),
+                        headers: cand.headers.clone(),
+                        active: false,
+                    };
+                    if !merged_mirrors.iter().any(|m| m.url == entry.url) {
+                        merged_mirrors.push(entry);
+                    }
+                } else {
+                    for m in &cand.mirrors {
+                        let mut clone = m.clone();
+                        clone.active = false;
+                        if !merged_mirrors
+                            .iter()
+                            .any(|existing| existing.url == clone.url)
+                        {
+                            merged_mirrors.push(clone);
+                        }
+                    }
+                }
+            }
+
+            let active_idx = merged_mirrors.iter().position(|m| m.online).unwrap_or(0);
+            let active_entry = merged_mirrors.remove(active_idx);
+            merged_mirrors.insert(0, active_entry);
+            for (idx, m) in merged_mirrors.iter_mut().enumerate() {
+                m.active = idx == 0;
+            }
+
+            let primary = &merged_mirrors[0];
+            let active_url = primary
+                .resolved_url
+                .clone()
+                .unwrap_or_else(|| primary.url.clone());
+            let active_status = if primary.online {
+                DownloadStatus::Grabbed
+            } else {
+                target.status
+            };
+            let active_total = primary.total_bytes.or(target.total_bytes);
+            let headers_json = primary
+                .headers
+                .as_ref()
+                .filter(|h| !h.is_empty())
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+            let mirror_urls_json = serde_json::to_string(&merged_mirrors)
+                .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+
+            tx.execute(
+                "UPDATE downloads
+                 SET url = ?2, total_bytes = ?3, supports_range = ?4, status = ?5,
+                     error = ?6, headers_json = ?7, mirror_urls_json = ?8
+                 WHERE id = ?1",
+                params![
+                    target.id,
+                    active_url,
+                    active_total.map(|v| v as i64),
+                    i64::from(primary.supports_range),
+                    active_status.as_str(),
+                    primary.error,
+                    headers_json,
+                    mirror_urls_json,
+                ],
+            )?;
+
+            let mut absorbed_ids = Vec::new();
+            let mut touched_packages = Vec::new();
+            for cand in candidates.into_iter().skip(1) {
+                tx.execute("DELETE FROM downloads WHERE id = ?1", params![cand.id])?;
+                absorbed_ids.push(cand.id);
+                if cand.package_id != target.package_id
+                    && !touched_packages.contains(&cand.package_id)
+                {
+                    touched_packages.push(cand.package_id);
+                }
+            }
+
+            for pkg_id in touched_packages {
+                let remaining: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM downloads WHERE package_id = ?1",
+                    params![pkg_id],
+                    |row| row.get(0),
+                )?;
+                if remaining == 0 {
+                    tx.execute("DELETE FROM packages WHERE id = ?1", params![pkg_id])?;
+                }
+            }
+
+            let updated = fetch_download_by_id(&tx, &target.id)?
+                .ok_or_else(|| CoreError::NotFound(format!("download {} not found", target.id)))?;
+            tx.commit()?;
+            Ok((updated, absorbed_ids))
+        })
+        .await
+    }
+
+    pub async fn split_grab_mirror(&self, download_id: String) -> CoreResult<PackageWithDownloads> {
+        self.run_blocking(move |conn| {
+            let tx = conn.transaction()?;
+            let dl = fetch_download_by_id(&tx, &download_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("download {download_id} not found")))?;
+            if !matches!(
+                dl.status,
+                DownloadStatus::Grabbed | DownloadStatus::Offline | DownloadStatus::DebridFailed
+            ) {
+                return Err(CoreError::InvalidState(format!(
+                    "download {download_id} is not in LinkGrabber (status: {})",
+                    dl.status.as_str()
+                )));
+            }
+            if dl.mirrors.len() < 2 {
+                return Err(CoreError::InvalidInput(
+                    "download does not have multiple mirrors to split".to_string(),
+                ));
+            }
+
+            let mut used_names = std::collections::HashSet::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT filename FROM downloads WHERE package_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![dl.package_id], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    used_names.insert(row?.to_lowercase());
+                }
+            }
+
+            let active_idx = dl.mirrors.iter().position(|m| m.active).unwrap_or(0);
+            let mut ordered = dl.mirrors.clone();
+            let primary = ordered.remove(active_idx);
+
+            let primary_url = primary
+                .resolved_url
+                .clone()
+                .unwrap_or_else(|| primary.url.clone());
+            let primary_status = if primary.online {
+                DownloadStatus::Grabbed
+            } else {
+                dl.status
+            };
+            let primary_headers_json = primary
+                .headers
+                .as_ref()
+                .filter(|h| !h.is_empty())
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+
+            tx.execute(
+                "UPDATE downloads
+                 SET url = ?2, total_bytes = ?3, supports_range = ?4, status = ?5,
+                     error = ?6, headers_json = ?7, mirror_urls_json = NULL
+                 WHERE id = ?1",
+                params![
+                    dl.id,
+                    primary_url,
+                    primary.total_bytes.or(dl.total_bytes).map(|v| v as i64),
+                    i64::from(primary.supports_range),
+                    primary_status.as_str(),
+                    primary.error,
+                    primary_headers_json,
+                ],
+            )?;
+
+            {
+                let mut insert_stmt = tx.prepare(
+                    "INSERT INTO downloads (
+                        id, package_id, url, filename, total_bytes, downloaded_bytes,
+                        status, supports_range, error, created_at, headers_json,
+                        is_media, media_formats_json, selected_format,
+                        auto_extract, priority, disabled, mirror_urls_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9, ?10, 0, NULL, NULL, ?11, ?12, ?13, NULL)",
+                )?;
+
+                for (idx, mirror) in ordered.into_iter().enumerate() {
+                    let base_name = mirror
+                        .filename
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| dl.filename.clone());
+                    let unique_name = dedupe_single_filename(&base_name, &mut used_names);
+                    let m_url = mirror
+                        .resolved_url
+                        .clone()
+                        .unwrap_or_else(|| mirror.url.clone());
+                    let m_status = if mirror.online {
+                        DownloadStatus::Grabbed
+                    } else {
+                        DownloadStatus::Offline
+                    };
+                    let m_headers_json = mirror
+                        .headers
+                        .as_ref()
+                        .filter(|h| !h.is_empty())
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+
+                    insert_stmt.execute(params![
+                        uuid::Uuid::new_v4().to_string(),
+                        dl.package_id,
+                        m_url,
+                        unique_name,
+                        mirror.total_bytes.map(|v| v as i64),
+                        m_status.as_str(),
+                        i64::from(mirror.supports_range),
+                        mirror.error,
+                        dl.created_at + idx as i64 + 1,
+                        m_headers_json,
+                        i64::from(dl.auto_extract),
+                        dl.priority.as_str(),
+                        i64::from(dl.disabled),
+                    ])?;
+                }
+            }
+
+            let pkg_id = dl.package_id.clone();
+            let pkg = fetch_package_with_downloads(&tx, &pkg_id)?
+                .ok_or_else(|| CoreError::NotFound(format!("package {pkg_id} not found")))?;
+            tx.commit()?;
+            Ok(pkg)
+        })
+        .await
+    }
+}
+
+fn sync_setting_debrid_key(
+    tx: &rusqlite::Transaction<'_>,
+    provider: &str,
+    raw_key: &str,
+    now_secs: i64,
+) -> CoreResult<()> {
+    let trimmed = raw_key.trim();
+    let setting_key = format!("{provider}_key");
+    if trimmed.is_empty() {
+        tx.execute("DELETE FROM settings WHERE key = ?1", params![setting_key])?;
+        tx.execute(
+            "DELETE FROM debrid_accounts WHERE provider = ?1",
+            params![provider],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![setting_key, trimmed],
+        )?;
+        tx.execute(
+            "INSERT INTO debrid_accounts (id, provider, api_key, enabled, priority, created_at)
+             VALUES (?1, ?2, ?3, 1, 0, ?4)
+             ON CONFLICT(provider) DO UPDATE SET api_key = excluded.api_key, enabled = 1",
+            params![
+                uuid::Uuid::new_v4().to_string(),
+                provider,
+                trimmed,
+                now_secs
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn read_all_debrid_accounts(conn: &Connection) -> CoreResult<Vec<DebridAccountRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, provider, api_key, enabled, priority, created_at
+         FROM debrid_accounts
+         ORDER BY priority DESC, created_at ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(DebridAccountRecord {
+            id: row.get(0)?,
+            provider: row.get(1)?,
+            api_key: row.get(2)?,
+            enabled: row.get::<_, i64>(3)? != 0,
+            priority: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn fetch_download_by_id(conn: &Connection, id: &str) -> CoreResult<Option<Download>> {
+    let dl = conn
+        .query_row(
+            "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
+                    status, supports_range, error, created_at, headers_json,
+                    is_media, media_formats_json, selected_format,
+                    auto_extract, priority, disabled, mirror_urls_json
+             FROM downloads WHERE id = ?1",
+            params![id],
+            row_to_download,
+        )
+        .optional()?;
+    Ok(dl)
+}
+
+fn fetch_package_with_downloads(
+    conn: &Connection,
+    package_id: &str,
+) -> CoreResult<Option<PackageWithDownloads>> {
+    let pkg = conn
+        .query_row(
+            "SELECT id, name, save_dir, created_at, passwords_json FROM packages WHERE id = ?1",
+            params![package_id],
+            |row| {
+                let pw_json: Option<String> = row.get(4)?;
+                let explicit_passwords: Vec<String> = pw_json
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                Ok(Package {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    save_dir: row.get(2)?,
+                    created_at: row.get(3)?,
+                    explicit_passwords,
+                })
+            },
+        )
+        .optional()?;
+    let Some(package) = pkg else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, package_id, url, filename, total_bytes, downloaded_bytes,
+                status, supports_range, error, created_at, headers_json,
+                is_media, media_formats_json, selected_format,
+                auto_extract, priority, disabled, mirror_urls_json
+         FROM downloads
+         WHERE package_id = ?1
+         ORDER BY created_at ASC",
+    )?;
+    let rows = stmt.query_map(params![package.id], row_to_download)?;
+    let mut downloads = Vec::new();
+    for row in rows {
+        downloads.push(row?);
+    }
+    Ok(Some(PackageWithDownloads { package, downloads }))
+}
+
+fn dedupe_single_filename(original: &str, used: &mut std::collections::HashSet<String>) -> String {
+    if used.insert(original.to_lowercase()) {
+        return original.to_string();
+    }
+    let (stem, ext) = match original.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s.to_string(), Some(e.to_string())),
+        _ => (original.to_string(), None),
+    };
+    let mut counter = 1u32;
+    loop {
+        let candidate = match &ext {
+            Some(e) => format!("{stem} ({counter}).{e}"),
+            None => format!("{stem} ({counter})"),
+        };
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        counter += 1;
+    }
 }
 
 fn read_stored_settings(conn: &Connection) -> CoreResult<StoredSettings> {
@@ -996,6 +1594,9 @@ fn read_stored_settings(conn: &Connection) -> CoreResult<StoredSettings> {
             "real_debrid_key" => out.real_debrid_key = Some(v),
             "torbox_key" => out.torbox_key = Some(v),
             "alldebrid_key" => out.alldebrid_key = Some(v),
+            "premiumize_key" => out.premiumize_key = Some(v),
+            "offcloud_key" => out.offcloud_key = Some(v),
+            "debrid_link_key" => out.debrid_link_key = Some(v),
             "debrid_priority" => {
                 let formatted = format_debrid_priority(&v);
                 out.debrid_priority = if formatted.is_empty() {
@@ -1015,7 +1616,36 @@ fn read_stored_settings(conn: &Connection) -> CoreResult<StoredSettings> {
                     out.tls_profile = profile;
                 }
             }
+            "watch_dir" => {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    out.watch_dir = Some(trimmed.to_string());
+                }
+            }
+            "watch_interval_secs" => {
+                if let Ok(secs) = v.parse::<u64>() {
+                    if secs >= 1 {
+                        out.watch_interval_secs = secs;
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    if let Ok(accounts) = read_all_debrid_accounts(conn) {
+        for acc in accounts {
+            if !acc.enabled {
+                continue;
+            }
+            match acc.provider.as_str() {
+                "real_debrid" => out.real_debrid_key = Some(acc.api_key),
+                "torbox" => out.torbox_key = Some(acc.api_key),
+                "alldebrid" => out.alldebrid_key = Some(acc.api_key),
+                "premiumize" => out.premiumize_key = Some(acc.api_key),
+                "offcloud" => out.offcloud_key = Some(acc.api_key),
+                "debrid_link" => out.debrid_link_key = Some(acc.api_key),
+                _ => {}
+            }
         }
     }
     Ok(out)
@@ -1063,6 +1693,41 @@ fn ensure_downloads_headers_column(conn: &Connection) -> CoreResult<()> {
             "ALTER TABLE downloads ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    if !existing.contains("mirror_urls_json") {
+        conn.execute("ALTER TABLE downloads ADD COLUMN mirror_urls_json TEXT", [])?;
+    }
+
+    // Backfill debrid_accounts from legacy settings keys if not yet migrated.
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    for (setting_key, provider) in [
+        ("real_debrid_key", "real_debrid"),
+        ("torbox_key", "torbox"),
+        ("alldebrid_key", "alldebrid"),
+        ("premiumize_key", "premiumize"),
+        ("offcloud_key", "offcloud"),
+        ("debrid_link_key", "debrid_link"),
+    ] {
+        let legacy: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![setting_key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(key_val) = legacy
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            conn.execute(
+                "INSERT OR IGNORE INTO debrid_accounts (id, provider, api_key, enabled, priority, created_at)
+                 VALUES (?1, ?2, ?3, 1, 0, ?4)",
+                params![uuid::Uuid::new_v4().to_string(), provider, key_val, now_secs],
+            )?;
+        }
     }
 
     let mut pkg_stmt = conn.prepare("PRAGMA table_info(packages)")?;
@@ -1130,6 +1795,10 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
     let auto_extract_i64: i64 = row.get(14)?;
     let priority_str: String = row.get(15)?;
     let disabled_i64: i64 = row.get(16)?;
+    let mirror_urls_json: Option<String> = row.get(17)?;
+    let mirrors: Vec<MirrorEntry> = mirror_urls_json
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
 
     let status = DownloadStatus::from_str(&status_str).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
@@ -1156,6 +1825,7 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<Download> {
         auto_extract: auto_extract_i64 != 0,
         priority,
         disabled: disabled_i64 != 0,
+        mirrors,
     })
 }
 

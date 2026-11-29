@@ -824,6 +824,81 @@
       color: var(--muted);
     }
 
+    .grab-check-col {
+      width: 32px;
+      text-align: center;
+      padding-left: 8px !important;
+      padding-right: 4px !important;
+    }
+
+    .grab-cb {
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+      vertical-align: middle;
+    }
+
+    .filename-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .mirror-badge {
+      flex-shrink: 0;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 3px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+    }
+
+    .mirror-badge:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+
+    .mirror-hosts {
+      margin-top: 2px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      white-space: normal;
+      word-break: break-word;
+    }
+
+    .btn-row-split {
+      height: 28px;
+      padding: 0 8px;
+      border-radius: 3px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      white-space: nowrap;
+    }
+
+    .btn-row-split:hover:not(:disabled) {
+      border-color: #36363d;
+      color: var(--text);
+      background: var(--panel-hover);
+    }
+
     .modal-tabs {
       flex-shrink: 0;
       display: flex;
@@ -980,6 +1055,13 @@
         </svg>
         <span id="probe-btn-label">Probe URLs</span>
       </button>
+      <button type="button" class="btn hidden" id="force-mirror-btn" title="Merge selected candidates into one mirrored download">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <rect x="2.5" y="2.5" width="7" height="7" rx="1" />
+          <path d="M6.5 13.5h7v-7" />
+        </svg>
+        <span id="force-mirror-label">Force Mirror</span>
+      </button>
       <button type="button" class="btn" id="start-all-btn" disabled>
         <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
           <polygon points="4,2.5 13.5,8 4,13.5" />
@@ -1003,10 +1085,13 @@
         <table id="grabber-table" class="hidden">
           <thead>
             <tr>
-              <th style="width: 48%;">Filename</th>
-              <th style="width: 14%;" class="text-right">Size</th>
+              <th class="grab-check-col">
+                <input type="checkbox" id="grabber-select-all" class="grab-cb" title="Select all candidates" />
+              </th>
+              <th style="width: 40%;">Filename</th>
+              <th style="width: 12%;" class="text-right">Size</th>
               <th style="width: 16%;">Status</th>
-              <th style="width: 22%;" class="text-right">Actions</th>
+              <th style="width: 28%;" class="text-right">Actions</th>
             </tr>
           </thead>
           <tbody id="grabber-tbody"></tbody>
@@ -1087,6 +1172,13 @@
           </div>
           <div class="field">
             <div class="field-label-row">
+              <label for="set-watch-dir">Watch Folder (optional)</label>
+              <span class="field-hint">.dlc, .metalink, .crawljob, .txt</span>
+            </div>
+            <input type="text" id="set-watch-dir" class="text-input" placeholder="Disabled (e.g. /watch or C:\watch)" spellcheck="false" autocomplete="off" />
+          </div>
+          <div class="field">
+            <div class="field-label-row">
               <label for="set-default-chunks">Default Chunks per Download</label>
             </div>
             <input type="number" id="set-default-chunks" class="text-input mono-num" min="1" max="16" />
@@ -1126,46 +1218,42 @@
         </div>
 
         <div class="modal-section">
-          <div class="section-title">Debrid Providers</div>
+          <div class="section-title">Debrid Accounts</div>
           <div class="field">
             <div class="field-label-row">
-              <label for="set-rd-key">Real-Debrid API Key</label>
-              <span class="field-hint mono-num" id="set-rd-status">Not configured</span>
+              <label for="debrid-provider-select">Provider</label>
+              <span class="field-hint">API key stored locally in SQLite</span>
             </div>
-            <div class="input-row">
-              <input type="password" id="set-rd-key" class="text-input" placeholder="Enter API key to set or replace..." autocomplete="off" />
-              <button type="button" class="btn" id="set-rd-clear-btn">Clear</button>
-            </div>
+            <select id="debrid-provider-select" class="select-input">
+              <option value="real_debrid">Real-Debrid</option>
+              <option value="torbox">TorBox</option>
+              <option value="alldebrid">AllDebrid</option>
+              <option value="premiumize">Premiumize</option>
+              <option value="offcloud">Offcloud</option>
+              <option value="debrid_link">Debrid-Link</option>
+            </select>
           </div>
 
           <div class="field">
             <div class="field-label-row">
-              <label for="set-tb-key">TorBox API Key</label>
-              <span class="field-hint mono-num" id="set-tb-status">Not configured</span>
+              <label for="debrid-api-key-input">API Key</label>
             </div>
             <div class="input-row">
-              <input type="password" id="set-tb-key" class="text-input" placeholder="Enter API key to set or replace..." autocomplete="off" />
-              <button type="button" class="btn" id="set-tb-clear-btn">Clear</button>
+              <input type="password" id="debrid-api-key-input" class="text-input" placeholder="Enter API key to add or replace..." autocomplete="off" />
+              <button type="button" class="btn btn-primary" id="debrid-account-save-btn">Save Key</button>
             </div>
           </div>
 
-          <div class="field">
-            <div class="field-label-row">
-              <label for="set-ad-key">AllDebrid API Key</label>
-              <span class="field-hint mono-num" id="set-ad-status">Not configured</span>
-            </div>
-            <div class="input-row">
-              <input type="password" id="set-ad-key" class="text-input" placeholder="Enter API key to set or replace..." autocomplete="off" />
-              <button type="button" class="btn" id="set-ad-clear-btn">Clear</button>
-            </div>
+          <div class="sub-list" id="debrid-accounts-list">
+            <div class="sub-list-empty">No debrid accounts configured</div>
           </div>
 
           <div class="field">
             <div class="field-label-row">
               <label for="set-debrid-priority">Failover Priority Order</label>
-              <span class="field-hint mono-num">real_debrid,torbox,alldebrid</span>
+              <span class="field-hint mono-num">real_debrid,torbox,alldebrid,premiumize,offcloud,debrid_link</span>
             </div>
-            <input type="text" id="set-debrid-priority" class="text-input mono-num" placeholder="real_debrid,torbox,alldebrid" spellcheck="false" autocomplete="off" />
+            <input type="text" id="set-debrid-priority" class="text-input mono-num" placeholder="real_debrid,torbox,alldebrid,premiumize,offcloud,debrid_link" spellcheck="false" autocomplete="off" />
           </div>
 
           <label class="checkbox-row">
@@ -1368,9 +1456,12 @@
         packages: [],
         rules: [],
         hooks: [],
+        debridAccounts: [],
         editingRuleId: null,
         liveMetrics: new Map(), // download_id -> { speed_bps, eta_secs }
         selectedFormats: new Map(), // download_id -> format_id
+        selectedGrabIds: new Set(), // download_id selected for mirror merge
+        expandedMirrors: new Set(), // download_id with inline mirror hosts open
         wsConnected: false,
         probing: false,
         refreshPending: false,
@@ -1388,7 +1479,10 @@
         importContainerBtn: document.getElementById("import-container-btn"),
         probeBtn: document.getElementById("probe-btn"),
         probeBtnLabel: document.getElementById("probe-btn-label"),
+        forceMirrorBtn: document.getElementById("force-mirror-btn"),
+        forceMirrorLabel: document.getElementById("force-mirror-label"),
         startAllBtn: document.getElementById("start-all-btn"),
+        grabberSelectAll: document.getElementById("grabber-select-all"),
         errorBanner: document.getElementById("error-banner"),
         errorBannerText: document.getElementById("error-banner-text"),
         errorDismissBtn: document.getElementById("error-dismiss-btn"),
@@ -1413,6 +1507,7 @@
         settingsSaveBtn: document.getElementById("settings-save-btn"),
         setDownloadDir: document.getElementById("set-download-dir"),
         setIncompleteDir: document.getElementById("set-incomplete-dir"),
+        setWatchDir: document.getElementById("set-watch-dir"),
         setDefaultChunks: document.getElementById("set-default-chunks"),
         setTlsProfile: document.getElementById("set-tls-profile"),
         setTlsStatus: document.getElementById("set-tls-status"),
@@ -1420,15 +1515,10 @@
         setCnlEnable: document.getElementById("set-cnl-enable"),
         setYtdlpPath: document.getElementById("set-ytdlp-path"),
         setFfmpegPath: document.getElementById("set-ffmpeg-path"),
-        setRdKey: document.getElementById("set-rd-key"),
-        setRdStatus: document.getElementById("set-rd-status"),
-        setRdClearBtn: document.getElementById("set-rd-clear-btn"),
-        setTbKey: document.getElementById("set-tb-key"),
-        setTbStatus: document.getElementById("set-tb-status"),
-        setTbClearBtn: document.getElementById("set-tb-clear-btn"),
-        setAdKey: document.getElementById("set-ad-key"),
-        setAdStatus: document.getElementById("set-ad-status"),
-        setAdClearBtn: document.getElementById("set-ad-clear-btn"),
+        debridProviderSelect: document.getElementById("debrid-provider-select"),
+        debridApiKeyInput: document.getElementById("debrid-api-key-input"),
+        debridAccountSaveBtn: document.getElementById("debrid-account-save-btn"),
+        debridAccountsList: document.getElementById("debrid-accounts-list"),
         setDebridPriority: document.getElementById("set-debrid-priority"),
         setDebridNoFreeFallback: document.getElementById("set-debrid-no-free-fallback"),
         setCookiesCount: document.getElementById("set-cookies-count"),
@@ -1678,9 +1768,86 @@
         renderDownloadsTable(downloadGroups);
       }
 
+      function updateGrabSelectionControls(visibleIds) {
+        for (const id of Array.from(state.selectedGrabIds)) {
+          if (!visibleIds.has(id)) {
+            state.selectedGrabIds.delete(id);
+          }
+        }
+        const selectedCount = state.selectedGrabIds.size;
+        el.forceMirrorBtn.classList.toggle("hidden", selectedCount < 2);
+        el.forceMirrorLabel.textContent = selectedCount >= 2
+          ? ("Force Mirror (" + selectedCount + ")")
+          : "Force Mirror";
+
+        const totalVisible = visibleIds.size;
+        el.grabberSelectAll.checked = totalVisible > 0 && selectedCount === totalVisible;
+        el.grabberSelectAll.indeterminate = selectedCount > 0 && selectedCount < totalVisible;
+      }
+
+      function formatMirrorHostTooltip(mirrors) {
+        return mirrors
+          .map((m) => (m.host || m.url) + (m.active ? " (active)" : (m.online ? "" : " (offline)")))
+          .join(" | ");
+      }
+
+      function appendFilenameAndMirrorInfo(tdName, dl, expandable) {
+        const hasMirrors = Array.isArray(dl.mirrors) && dl.mirrors.length >= 2;
+        const fnameRow = document.createElement("div");
+        fnameRow.className = "filename-row";
+
+        const fname = document.createElement("div");
+        fname.className = "filename";
+        fname.textContent = dl.filename;
+        fname.title = dl.url;
+        fnameRow.appendChild(fname);
+
+        if (hasMirrors) {
+          const badge = document.createElement("button");
+          badge.type = "button";
+          badge.className = "mirror-badge";
+          badge.textContent = dl.mirrors.length + " mirrors";
+          badge.title = formatMirrorHostTooltip(dl.mirrors);
+          if (expandable) {
+            badge.addEventListener("click", () => {
+              if (state.expandedMirrors.has(dl.id)) {
+                state.expandedMirrors.delete(dl.id);
+              } else {
+                state.expandedMirrors.add(dl.id);
+              }
+              render();
+            });
+          }
+          fnameRow.appendChild(badge);
+        }
+
+        const sub = document.createElement("div");
+        sub.className = dl.error ? "subline err-text" : "subline";
+        sub.textContent = dl.error ? dl.error : dl.url;
+        sub.title = dl.error || dl.url;
+
+        tdName.appendChild(fnameRow);
+        tdName.appendChild(sub);
+
+        if (hasMirrors && expandable && state.expandedMirrors.has(dl.id)) {
+          const hostList = document.createElement("div");
+          hostList.className = "mirror-hosts";
+          hostList.textContent = "Mirrors: " + formatMirrorHostTooltip(dl.mirrors);
+          tdName.appendChild(hostList);
+        }
+      }
+
       function renderGrabberTable(groups) {
         const tbody = el.grabberTbody;
         tbody.textContent = "";
+
+        const visibleIds = new Set();
+        for (const group of groups) {
+          for (const dl of group.items) {
+            visibleIds.add(dl.id);
+          }
+        }
+        updateGrabSelectionControls(visibleIds);
 
         if (groups.length === 0) {
           el.grabberTable.classList.add("hidden");
@@ -1692,23 +1859,31 @@
         el.grabberEmpty.classList.add("hidden");
 
         for (const group of groups) {
-          tbody.appendChild(createPkgHeaderRow(group.pkg, 4));
+          tbody.appendChild(createPkgHeaderRow(group.pkg, 5));
           for (const dl of group.items) {
             const tr = document.createElement("tr");
             tr.className = "item-row";
 
+            const tdCheck = document.createElement("td");
+            tdCheck.className = "grab-check-col";
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.className = "grab-cb";
+            cb.checked = state.selectedGrabIds.has(dl.id);
+            cb.title = "Select candidate for mirror merge";
+            cb.addEventListener("change", () => {
+              if (cb.checked) {
+                state.selectedGrabIds.add(dl.id);
+              } else {
+                state.selectedGrabIds.delete(dl.id);
+              }
+              updateGrabSelectionControls(visibleIds);
+            });
+            tdCheck.appendChild(cb);
+
             const tdName = document.createElement("td");
             tdName.className = "cell-name";
-            const fname = document.createElement("div");
-            fname.className = "filename";
-            fname.textContent = dl.filename;
-            fname.title = dl.url;
-            const sub = document.createElement("div");
-            sub.className = dl.error ? "subline err-text" : "subline";
-            sub.textContent = dl.error ? dl.error : dl.url;
-            sub.title = dl.error || dl.url;
-            tdName.appendChild(fname);
-            tdName.appendChild(sub);
+            appendFilenameAndMirrorInfo(tdName, dl, true);
 
             const tdSize = document.createElement("td");
             tdSize.className = "text-right mono-num";
@@ -1734,6 +1909,16 @@
             const tdActions = document.createElement("td");
             const actions = document.createElement("div");
             actions.className = "actions-cell";
+
+            if (Array.isArray(dl.mirrors) && dl.mirrors.length >= 2) {
+              const splitBtn = document.createElement("button");
+              splitBtn.type = "button";
+              splitBtn.className = "btn-row-split";
+              splitBtn.textContent = "Split";
+              splitBtn.title = "Split grouped mirrors into separate candidates";
+              splitBtn.addEventListener("click", () => splitMirror(dl.id));
+              actions.appendChild(splitBtn);
+            }
 
             let chosenFormatId = null;
             if (dl.is_media && Array.isArray(dl.media_formats) && dl.media_formats.length > 0) {
@@ -1788,6 +1973,7 @@
             actions.appendChild(rmBtn);
             tdActions.appendChild(actions);
 
+            tr.appendChild(tdCheck);
             tr.appendChild(tdName);
             tr.appendChild(tdSize);
             tr.appendChild(tdStatus);
@@ -1818,16 +2004,7 @@
 
             const tdName = document.createElement("td");
             tdName.className = "cell-name";
-            const fname = document.createElement("div");
-            fname.className = "filename";
-            fname.textContent = dl.filename;
-            fname.title = dl.url;
-            const sub = document.createElement("div");
-            sub.className = dl.error ? "subline err-text" : "subline";
-            sub.textContent = dl.error ? dl.error : dl.url;
-            sub.title = dl.error || dl.url;
-            tdName.appendChild(fname);
-            tdName.appendChild(sub);
+            appendFilenameAndMirrorInfo(tdName, dl, false);
 
             const tdSize = document.createElement("td");
             tdSize.className = "text-right mono-num";
@@ -2087,6 +2264,8 @@
 
       function applyProgressEvent(ev) {
         if (ev.status === "removed") {
+          state.selectedGrabIds.delete(ev.download_id);
+          state.expandedMirrors.delete(ev.download_id);
           removeDownloadFromState(ev.download_id);
           render();
           return;
@@ -2099,6 +2278,9 @@
               dl.downloaded_bytes = ev.downloaded_bytes;
               if (ev.total_bytes !== null && ev.total_bytes !== undefined) {
                 dl.total_bytes = ev.total_bytes;
+              }
+              if (ev.url) {
+                dl.url = ev.url;
               }
               dl.status = ev.status;
               dl.error = ev.error ?? null;
@@ -2173,6 +2355,7 @@
       function applySettingsView(view) {
         el.setDownloadDir.value = view.download_dir || "";
         el.setIncompleteDir.value = view.incomplete_dir || "";
+        el.setWatchDir.value = view.watch_dir || "";
         el.setDefaultChunks.value = String(view.default_chunks || 4);
 
         const tlsCompiled = Boolean(view.browser_tls_compiled);
@@ -2187,41 +2370,10 @@
           : "Not compiled in this build (use --features browser-tls)";
         el.setTlsStatus.className = tlsCompiled ? "field-hint configured" : "field-hint";
 
-        el.setRdKey.value = "";
-        el.setTbKey.value = "";
-        el.setAdKey.value = "";
+        el.debridApiKeyInput.value = "";
+        renderDebridAccountsList(view.debrid_accounts || []);
 
-        if (view.real_debrid_configured) {
-          el.setRdStatus.textContent = "Configured (" + (view.real_debrid_hint || "****") + ")";
-          el.setRdStatus.classList.add("configured");
-          el.setRdClearBtn.disabled = false;
-        } else {
-          el.setRdStatus.textContent = "Not configured";
-          el.setRdStatus.classList.remove("configured");
-          el.setRdClearBtn.disabled = true;
-        }
-
-        if (view.torbox_configured) {
-          el.setTbStatus.textContent = "Configured (" + (view.torbox_hint || "****") + ")";
-          el.setTbStatus.classList.add("configured");
-          el.setTbClearBtn.disabled = false;
-        } else {
-          el.setTbStatus.textContent = "Not configured";
-          el.setTbStatus.classList.remove("configured");
-          el.setTbClearBtn.disabled = true;
-        }
-
-        if (view.alldebrid_configured) {
-          el.setAdStatus.textContent = "Configured (" + (view.alldebrid_hint || "****") + ")";
-          el.setAdStatus.classList.add("configured");
-          el.setAdClearBtn.disabled = false;
-        } else {
-          el.setAdStatus.textContent = "Not configured";
-          el.setAdStatus.classList.remove("configured");
-          el.setAdClearBtn.disabled = true;
-        }
-
-        el.setDebridPriority.value = view.debrid_priority || "real_debrid,torbox,alldebrid";
+        el.setDebridPriority.value = view.debrid_priority || "real_debrid,torbox,alldebrid,premiumize,offcloud,debrid_link";
         el.setDebridNoFreeFallback.checked = Boolean(view.debrid_no_free_fallback);
         el.setCookiesCount.textContent = String(view.cookies_count ?? 0);
         el.setDeleteAfterExtract.checked = Boolean(view.delete_after_extract);
@@ -2229,6 +2381,41 @@
         el.setCnlEnable.checked = Boolean(view.enable_cnl);
         el.setYtdlpPath.value = view.ytdlp_path || "";
         el.setFfmpegPath.value = view.ffmpeg_path || "";
+      }
+
+      function renderDebridAccountsList(accounts) {
+        state.debridAccounts = accounts || [];
+        el.debridAccountsList.textContent = "";
+        if (state.debridAccounts.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "sub-list-empty";
+          empty.textContent = "No debrid accounts configured";
+          el.debridAccountsList.appendChild(empty);
+          return;
+        }
+        for (const acc of state.debridAccounts) {
+          const row = document.createElement("div");
+          row.className = "sub-list-row";
+          const main = document.createElement("span");
+          main.className = "sub-list-main";
+          main.textContent = acc.provider_label;
+          const actions = document.createElement("div");
+          actions.className = "modal-footer-actions";
+          const hint = document.createElement("span");
+          hint.className = "sub-list-meta mono-num tool-status-found";
+          hint.textContent = acc.hint;
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "btn-icon danger";
+          rmBtn.title = "Remove " + acc.provider_label + " account";
+          rmBtn.appendChild(trashIcon());
+          rmBtn.addEventListener("click", () => deleteDebridAccount(acc.id));
+          actions.appendChild(hint);
+          actions.appendChild(rmBtn);
+          row.appendChild(main);
+          row.appendChild(actions);
+          el.debridAccountsList.appendChild(row);
+        }
       }
 
       function renderPasswordsList(items) {
@@ -2759,9 +2946,10 @@
         const payload = {
           download_dir: el.setDownloadDir.value.trim(),
           incomplete_dir: el.setIncompleteDir.value.trim(),
+          watch_dir: el.setWatchDir.value.trim(),
           default_chunks: chunks,
           tls_profile: el.setTlsProfile.value,
-          debrid_priority: el.setDebridPriority.value.trim() || "real_debrid,torbox,alldebrid",
+          debrid_priority: el.setDebridPriority.value.trim() || "real_debrid,torbox,alldebrid,premiumize,offcloud,debrid_link",
           debrid_no_free_fallback: el.setDebridNoFreeFallback.checked,
           delete_after_extract: el.setDeleteAfterExtract.checked,
           clipboard_watch: el.setClipboardWatch.checked,
@@ -2769,21 +2957,24 @@
           ytdlp_path: el.setYtdlpPath.value.trim(),
           ffmpeg_path: el.setFfmpegPath.value.trim(),
         };
-        const rdVal = el.setRdKey.value.trim();
-        if (rdVal) {
-          payload.real_debrid_key = rdVal;
-        }
-        const tbVal = el.setTbKey.value.trim();
-        if (tbVal) {
-          payload.torbox_key = tbVal;
-        }
-        const adVal = el.setAdKey.value.trim();
-        if (adVal) {
-          payload.alldebrid_key = adVal;
-        }
 
         el.settingsSaveBtn.disabled = true;
         try {
+          const pendingApiKey = el.debridApiKeyInput.value.trim();
+          if (pendingApiKey) {
+            const accResp = await apiFetch("/api/debrid/accounts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                provider: el.debridProviderSelect.value,
+                api_key: pendingApiKey,
+              }),
+            });
+            if (!accResp.ok) {
+              const data = await accResp.json().catch(() => ({}));
+              throw new Error(data.error || ("HTTP " + accResp.status));
+            }
+          }
           const resp = await apiFetch("/api/settings", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2804,25 +2995,100 @@
         }
       }
 
-      async function clearDebridKey(field) {
+      async function saveDebridAccount() {
+        const provider = el.debridProviderSelect.value;
+        const apiKey = el.debridApiKeyInput.value.trim();
+        if (!apiKey) {
+          setModalStatus("Enter an API key first.", "err");
+          return;
+        }
         setModalStatus("");
-        const payload = {};
-        payload[field] = "";
+        el.debridAccountSaveBtn.disabled = true;
         try {
-          const resp = await apiFetch("/api/settings", {
+          const resp = await apiFetch("/api/debrid/accounts", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
+            body: JSON.stringify({ provider, api_key: apiKey }),
           });
           if (!resp.ok) {
             const data = await resp.json().catch(() => ({}));
             throw new Error(data.error || ("HTTP " + resp.status));
           }
-          const view = await resp.json();
-          applySettingsView(view);
-          setModalStatus("API key cleared.", "ok");
+          el.debridApiKeyInput.value = "";
+          const listResp = await apiFetch("/api/debrid/accounts");
+          if (listResp.ok) {
+            renderDebridAccountsList(await listResp.json());
+          }
+          setModalStatus("Debrid account saved.", "ok");
         } catch (err) {
-          setModalStatus("Failed to clear key: " + err.message, "err");
+          setModalStatus("Failed to save debrid account: " + err.message, "err");
+        } finally {
+          el.debridAccountSaveBtn.disabled = false;
+        }
+      }
+
+      async function deleteDebridAccount(id) {
+        setModalStatus("");
+        try {
+          const resp = await apiFetch("/api/debrid/accounts/" + encodeURIComponent(id), {
+            method: "DELETE",
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          const listResp = await apiFetch("/api/debrid/accounts");
+          if (listResp.ok) {
+            renderDebridAccountsList(await listResp.json());
+          }
+          setModalStatus("Debrid account removed.", "ok");
+        } catch (err) {
+          setModalStatus("Failed to remove debrid account: " + err.message, "err");
+        }
+      }
+
+      async function mergeSelectedMirrors() {
+        const ids = Array.from(state.selectedGrabIds);
+        if (ids.length < 2) {
+          return;
+        }
+        clearError();
+        el.forceMirrorBtn.disabled = true;
+        try {
+          const resp = await apiFetch("/api/grab/mirrors/merge", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ download_ids: ids }),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          state.selectedGrabIds.clear();
+          await fetchPackages();
+        } catch (err) {
+          showError("Force Mirror failed: " + err.message);
+        } finally {
+          el.forceMirrorBtn.disabled = false;
+        }
+      }
+
+      async function splitMirror(downloadId) {
+        clearError();
+        try {
+          const resp = await apiFetch("/api/grab/mirrors/split", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ download_id: downloadId }),
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(() => ({}));
+            throw new Error(data.error || ("HTTP " + resp.status));
+          }
+          state.expandedMirrors.delete(downloadId);
+          await fetchPackages();
+        } catch (err) {
+          showError("Split mirror failed: " + err.message);
         }
       }
 
@@ -2944,6 +3210,21 @@
         el.containerFileInput.value = "";
       });
       el.startAllBtn.addEventListener("click", startAllGrabbed);
+      el.forceMirrorBtn.addEventListener("click", mergeSelectedMirrors);
+      el.grabberSelectAll.addEventListener("change", () => {
+        if (el.grabberSelectAll.checked) {
+          for (const pkg of state.packages) {
+            for (const dl of pkg.downloads) {
+              if (GRABBER_STATUSES.has(dl.status)) {
+                state.selectedGrabIds.add(dl.id);
+              }
+            }
+          }
+        } else {
+          state.selectedGrabIds.clear();
+        }
+        render();
+      });
       el.errorDismissBtn.addEventListener("click", clearError);
       el.urlInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
@@ -2970,9 +3251,13 @@
       el.settingsCloseBtn.addEventListener("click", closeSettingsModal);
       el.settingsCancelBtn.addEventListener("click", closeSettingsModal);
       el.settingsSaveBtn.addEventListener("click", saveSettings);
-      el.setRdClearBtn.addEventListener("click", () => clearDebridKey("real_debrid_key"));
-      el.setTbClearBtn.addEventListener("click", () => clearDebridKey("torbox_key"));
-      el.setAdClearBtn.addEventListener("click", () => clearDebridKey("alldebrid_key"));
+      el.debridAccountSaveBtn.addEventListener("click", saveDebridAccount);
+      el.debridApiKeyInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          saveDebridAccount();
+        }
+      });
       el.cookiesFileBtn.addEventListener("click", () => el.cookiesFileInput.click());
       el.cookiesFileInput.addEventListener("change", (e) => {
         const file = e.target.files && e.target.files[0];

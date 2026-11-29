@@ -1,4 +1,7 @@
 pub mod alldebrid;
+pub mod debrid_link;
+pub mod offcloud;
+pub mod premiumize;
 pub mod real_debrid;
 pub mod torbox;
 
@@ -9,17 +12,47 @@ use async_trait::async_trait;
 use crate::error::CoreResult;
 
 pub use alldebrid::AllDebridProvider;
+pub use debrid_link::DebridLinkProvider;
+pub use offcloud::OffcloudProvider;
+pub use premiumize::PremiumizeProvider;
 pub use real_debrid::RealDebridProvider;
 pub use torbox::TorBoxProvider;
 
-pub const DEFAULT_DEBRID_PRIORITY: &str = "real_debrid,torbox,alldebrid";
+pub const DEFAULT_DEBRID_PRIORITY: &str =
+    "real_debrid,torbox,alldebrid,premiumize,offcloud,debrid_link";
+
+pub const ALL_DEBRID_PROVIDERS: &[&str] = &[
+    "real_debrid",
+    "torbox",
+    "alldebrid",
+    "premiumize",
+    "offcloud",
+    "debrid_link",
+];
 
 pub fn normalize_debrid_id(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "real_debrid" | "real-debrid" | "realdebrid" | "rd" => Some("real_debrid"),
         "torbox" | "tor_box" | "tor-box" | "tb" => Some("torbox"),
         "alldebrid" | "all_debrid" | "all-debrid" | "ad" => Some("alldebrid"),
+        "premiumize" | "premiumize.me" | "pm" => Some("premiumize"),
+        "offcloud" | "offcloud.com" | "oc" => Some("offcloud"),
+        "debrid_link" | "debrid-link" | "debridlink" | "debrid-link.com" | "dl" => {
+            Some("debrid_link")
+        }
         _ => None,
+    }
+}
+
+pub fn debrid_display_name(provider_id: &str) -> &'static str {
+    match normalize_debrid_id(provider_id) {
+        Some("real_debrid") => "Real-Debrid",
+        Some("torbox") => "TorBox",
+        Some("alldebrid") => "AllDebrid",
+        Some("premiumize") => "Premiumize",
+        Some("offcloud") => "Offcloud",
+        Some("debrid_link") => "Debrid-Link",
+        _ => "Unknown",
     }
 }
 
@@ -33,7 +66,7 @@ pub fn parse_debrid_priority(raw: &str) -> Vec<&'static str> {
         }
     }
     if out.is_empty() {
-        vec!["real_debrid", "torbox", "alldebrid"]
+        ALL_DEBRID_PROVIDERS.to_vec()
     } else {
         out
     }
@@ -74,5 +107,76 @@ pub(crate) fn host_matches(host: &str, supported_domains: &HashSet<String>) -> b
             Some((_, rest)) if !rest.is_empty() => candidate = rest,
             _ => return false,
         }
+    }
+}
+
+pub(crate) fn insert_normalized_domains(
+    set: &mut HashSet<String>,
+    domains: impl IntoIterator<Item = String>,
+) {
+    for raw in domains {
+        let normalized = raw
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !normalized.is_empty() {
+            set.insert(normalized);
+        }
+    }
+}
+
+pub(crate) fn redact_api_key(text: &str, api_key: &str) -> String {
+    let mut out = text.to_string();
+    let trimmed = api_key.trim();
+    if !trimmed.is_empty() {
+        out = out.replace(trimmed, "[REDACTED]");
+        let encoded: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
+        if !encoded.is_empty() && encoded != trimmed {
+            out = out.replace(&encoded, "[REDACTED]");
+        }
+    }
+
+    for param in [
+        "?key=", "&key=", "?apikey=", "&apikey=", "?token=", "&token=",
+    ] {
+        let mut start_search = 0;
+        while let Some(rel) = out[start_search..].find(param) {
+            let val_start = start_search + rel + param.len();
+            let val_end = out[val_start..]
+                .find(|c: char| c == '&' || c.is_whitespace() || c == ')' || c == '"' || c == '\'')
+                .map(|off| val_start + off)
+                .unwrap_or(out.len());
+            if val_end > val_start {
+                out.replace_range(val_start..val_end, "[REDACTED]");
+                start_search = val_start + "[REDACTED]".len();
+            } else {
+                start_search = val_start;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_all_six_debrid_providers_and_redacts_secrets() {
+        assert_eq!(normalize_debrid_id("pm"), Some("premiumize"));
+        assert_eq!(normalize_debrid_id("Premiumize"), Some("premiumize"));
+        assert_eq!(normalize_debrid_id("offcloud"), Some("offcloud"));
+        assert_eq!(normalize_debrid_id("Debrid-Link"), Some("debrid_link"));
+        assert_eq!(normalize_debrid_id("debridlink"), Some("debrid_link"));
+        assert_eq!(
+            parse_debrid_priority("premiumize, offcloud, debrid-link"),
+            vec!["premiumize", "offcloud", "debrid_link"]
+        );
+
+        let raw_err = "error sending request for url (https://offcloud.com/api/instant?key=super_secret_abc+1): timeout";
+        let redacted = redact_api_key(raw_err, "super_secret_abc+1");
+        assert!(!redacted.contains("super_secret_abc"));
+        assert!(redacted.contains("[REDACTED]"));
     }
 }

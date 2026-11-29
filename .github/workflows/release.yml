@@ -139,7 +139,7 @@ jobs:
         if: matrix.platform == 'windows-x64'
         shell: pwsh
         run: |
-          $version = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "0.1.0" }
+          $version = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $matches[1] } else { "0.2.0" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $files = @('target/release/winchr.exe', 'README.md')
           if (Test-Path 'LICENSE') { $files += 'LICENSE' }
@@ -151,7 +151,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ -z "$VERSION" ] || [ "$VERSION" = "$GITHUB_REF_NAME" ]; then
-            VERSION="0.1.0"
+            VERSION="0.2.0"
           fi
           mkdir -p dist/pkg
           cp target/release/winchr dist/pkg/
@@ -171,12 +171,20 @@ jobs:
     needs: [desktop, cli]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: '*-x64'
           path: dist
           merge-multiple: true
+
+      - name: Package MV3 browser extension
+        run: |
+          mkdir -p dist
+          (cd extension && zip -r ../dist/winchr-extension-mv3.zip .)
 
       - name: Generate SHA256SUMS.txt
         working-directory: dist

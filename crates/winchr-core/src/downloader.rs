@@ -2,14 +2,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{broadcast, watch, Mutex};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -20,20 +20,24 @@ use crate::containers;
 use crate::cookies::{self, CookieJar};
 use crate::db::Database;
 use crate::debrid::{
-    parse_debrid_priority, AllDebridProvider, DebridProvider, RealDebridProvider, TorBoxProvider,
+    debrid_display_name, parse_debrid_priority, AllDebridProvider, DebridLinkProvider,
+    DebridProvider, OffcloudProvider, PremiumizeProvider, RealDebridProvider, TorBoxProvider,
+    ALL_DEBRID_PROVIDERS,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::extractor;
+use crate::folder_watch;
 use crate::grabber::{self, MediaProbeOptions};
 use crate::hooks::{
     self, HookEntry, HookEvent, HookExecutionResult, HookInput, HookPayload, DEFAULT_SHELL_TIMEOUT,
 };
 use crate::http::{is_browser_tls_compiled, HttpClient};
 use crate::media;
+use crate::mirrors;
 use crate::models::{
-    ChunkRecord, Download, DownloadPriority, DownloadStatus, Package, PackageWithDownloads,
-    PasswordEntry, PluginInfo, ProgressEvent, SettingsUpdate, SettingsView, StoredSettings,
-    ToolsStatus,
+    ChunkRecord, DebridAccountInput, DebridAccountRecord, DebridAccountView, Download,
+    DownloadPriority, DownloadStatus, Package, PackageWithDownloads, PasswordEntry, PluginInfo,
+    ProgressEvent, SettingsUpdate, SettingsView, StoredSettings, ToolsStatus,
 };
 use crate::packagizer::{self, PackagizerEvaluation, PackagizerRule, PackagizerRuleInput};
 use crate::plugins::PluginManager;
@@ -149,6 +153,9 @@ pub struct CoreEngine {
     hook_coordinator: Arc<HookCoordinator>,
     clipboard_watch: Arc<AtomicBool>,
     enable_cnl: Arc<AtomicBool>,
+    folder_watch_cancel: CancellationToken,
+    folder_watch_notify: Arc<Notify>,
+    folder_watch_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl CoreEngine {
@@ -187,7 +194,8 @@ impl CoreEngine {
 
         let http_client =
             HttpClient::new(client, Arc::clone(&cookie_jar), stored_settings.tls_profile)?;
-        let providers = build_debrid_providers(http_client.standard_client(), &stored_settings);
+        let accounts = db.list_debrid_accounts_sync()?;
+        let providers = build_debrid_providers(&http_client, &stored_settings, &accounts);
         let plugin_manager = Arc::new(PluginManager::load_from_dir(
             &config.plugins_dir,
             http_client.clone(),
@@ -209,7 +217,33 @@ impl CoreEngine {
             hook_coordinator: Arc::new(HookCoordinator::default()),
             clipboard_watch,
             enable_cnl,
+            folder_watch_cancel: CancellationToken::new(),
+            folder_watch_notify: Arc::new(Notify::new()),
+            folder_watch_handle: StdMutex::new(None),
         })
+    }
+
+    pub fn start_folder_watch(self: &Arc<Self>) {
+        if self.folder_watch_cancel.is_cancelled() || tokio::runtime::Handle::try_current().is_err()
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.folder_watch_handle.lock() {
+            if guard.is_none() {
+                *guard = Some(folder_watch::spawn_folder_watch_loop(
+                    Arc::clone(self),
+                    self.folder_watch_cancel.clone(),
+                    Arc::clone(&self.folder_watch_notify),
+                ));
+            }
+        }
+    }
+
+    pub async fn watch_settings(&self) -> (Option<String>, u64) {
+        match self.db.get_stored_settings().await {
+            Ok(s) => (s.watch_dir, s.watch_interval_secs.max(1)),
+            Err(_) => (None, folder_watch::DEFAULT_WATCH_INTERVAL_SECS),
+        }
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -293,7 +327,8 @@ impl CoreEngine {
 
     pub async fn get_settings(&self) -> CoreResult<SettingsView> {
         let stored = self.db.get_stored_settings().await?;
-        Ok(self.settings_to_view(&stored))
+        let accounts = self.db.list_debrid_accounts().await?;
+        Ok(self.settings_to_view(&stored, &accounts))
     }
 
     pub async fn update_settings(&self, update: SettingsUpdate) -> CoreResult<SettingsView> {
@@ -309,16 +344,78 @@ impl CoreEngine {
                 tokio::fs::create_dir_all(trimmed).await?;
             }
         }
+        if let Some(ref watch_dir) = update.watch_dir {
+            let trimmed = watch_dir.trim();
+            if !trimmed.is_empty() {
+                tokio::fs::create_dir_all(trimmed).await?;
+            }
+        }
         let stored = self.db.update_settings(update).await?;
         self.clipboard_watch
             .store(stored.clipboard_watch, Ordering::Release);
         self.enable_cnl.store(stored.enable_cnl, Ordering::Release);
         self.http_client.set_profile(stored.tls_profile);
-        let new_providers = build_debrid_providers(self.http_client.standard_client(), &stored);
+        let accounts = self.db.list_debrid_accounts().await?;
+        self.refresh_debrid_providers(&stored, &accounts);
+        self.folder_watch_notify.notify_one();
+        Ok(self.settings_to_view(&stored, &accounts))
+    }
+
+    fn refresh_debrid_providers(&self, stored: &StoredSettings, accounts: &[DebridAccountRecord]) {
+        let new_providers = build_debrid_providers(&self.http_client, stored, accounts);
         if let Ok(mut guard) = self.debrid_providers.write() {
             *guard = new_providers;
         }
-        Ok(self.settings_to_view(&stored))
+    }
+
+    pub async fn list_debrid_accounts(&self) -> CoreResult<Vec<DebridAccountView>> {
+        let accounts = self.db.list_debrid_accounts().await?;
+        Ok(accounts.iter().map(account_to_view).collect())
+    }
+
+    pub async fn upsert_debrid_account(
+        &self,
+        input: DebridAccountInput,
+    ) -> CoreResult<DebridAccountView> {
+        let record = self
+            .db
+            .upsert_debrid_account(input, unix_timestamp_secs())
+            .await?;
+        let stored = self.db.get_stored_settings().await?;
+        let accounts = self.db.list_debrid_accounts().await?;
+        self.refresh_debrid_providers(&stored, &accounts);
+        Ok(account_to_view(&record))
+    }
+
+    pub async fn delete_debrid_account(&self, id: &str) -> CoreResult<bool> {
+        let removed = self.db.delete_debrid_account(id.to_string()).await?;
+        if removed {
+            let stored = self.db.get_stored_settings().await?;
+            let accounts = self.db.list_debrid_accounts().await?;
+            self.refresh_debrid_providers(&stored, &accounts);
+        }
+        Ok(removed)
+    }
+
+    pub async fn merge_grab_mirrors(&self, download_ids: Vec<String>) -> CoreResult<Download> {
+        let (merged, absorbed_ids) = self.db.merge_grab_mirrors(download_ids).await?;
+        for absorbed_id in absorbed_ids {
+            let _ = self.tx.send(ProgressEvent {
+                download_id: absorbed_id,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                speed_bps: 0,
+                eta_secs: None,
+                status: DownloadStatus::Removed,
+                error: None,
+                url: None,
+            });
+        }
+        Ok(merged)
+    }
+
+    pub async fn split_grab_mirror(&self, download_id: &str) -> CoreResult<PackageWithDownloads> {
+        self.db.split_grab_mirror(download_id.to_string()).await
     }
 
     pub async fn import_cookies(&self, raw_netscape_text: &str) -> CoreResult<usize> {
@@ -452,7 +549,11 @@ impl CoreEngine {
         .await
     }
 
-    fn settings_to_view(&self, stored: &StoredSettings) -> SettingsView {
+    fn settings_to_view(
+        &self,
+        stored: &StoredSettings,
+        accounts: &[DebridAccountRecord],
+    ) -> SettingsView {
         SettingsView {
             download_dir: stored
                 .download_dir
@@ -471,6 +572,13 @@ impl CoreEngine {
             torbox_hint: stored.torbox_key.as_deref().map(mask_secret_hint),
             alldebrid_configured: stored.alldebrid_key.is_some(),
             alldebrid_hint: stored.alldebrid_key.as_deref().map(mask_secret_hint),
+            premiumize_configured: stored.premiumize_key.is_some(),
+            premiumize_hint: stored.premiumize_key.as_deref().map(mask_secret_hint),
+            offcloud_configured: stored.offcloud_key.is_some(),
+            offcloud_hint: stored.offcloud_key.as_deref().map(mask_secret_hint),
+            debrid_link_configured: stored.debrid_link_key.is_some(),
+            debrid_link_hint: stored.debrid_link_key.as_deref().map(mask_secret_hint),
+            debrid_accounts: accounts.iter().map(account_to_view).collect(),
             debrid_priority: stored.debrid_priority.clone(),
             debrid_no_free_fallback: stored.debrid_no_free_fallback,
             cookies_count: self.cookie_jar.len(),
@@ -481,6 +589,8 @@ impl CoreEngine {
             enable_cnl: stored.enable_cnl,
             tls_profile: stored.tls_profile,
             browser_tls_compiled: is_browser_tls_compiled(),
+            watch_dir: stored.watch_dir.clone(),
+            watch_interval_secs: stored.watch_interval_secs,
         }
     }
 
@@ -558,7 +668,7 @@ impl CoreEngine {
         };
 
         let providers = self.snapshot_debrid_providers();
-        let mut probed = grabber::probe_urls_with_context(
+        let probed = grabber::probe_urls_with_context(
             &self.http_client,
             &cleaned_urls,
             Some(&self.cookie_jar),
@@ -567,6 +677,7 @@ impl CoreEngine {
             Some(&media_opts),
         )
         .await;
+        let mut probed = mirrors::collapse_probed_mirrors(probed);
 
         let default_dir = stored_settings
             .download_dir
@@ -670,6 +781,7 @@ impl CoreEngine {
                 auto_extract,
                 priority,
                 disabled,
+                mirrors: item.mirrors,
             });
         }
 
@@ -686,6 +798,7 @@ impl CoreEngine {
                 eta_secs: None,
                 status: dl.status,
                 error: dl.error.clone(),
+                url: None,
             });
         }
 
@@ -773,8 +886,9 @@ impl CoreEngine {
                 Some(&media_opts),
             )
             .await;
-            let reprobed = items.pop().unwrap_or(crate::models::ProbedUrl {
+            let mut reprobed = items.pop().unwrap_or(crate::models::ProbedUrl {
                 url: download.url.clone(),
+                source_url: Some(download.url.clone()),
                 filename: download.filename.clone(),
                 total_bytes: None,
                 supports_range: false,
@@ -785,7 +899,48 @@ impl CoreEngine {
                 is_media: download.is_media,
                 media_formats: Vec::new(),
                 selected_format: None,
+                mirrors: Vec::new(),
             });
+            if !reprobed.online && download.mirrors.len() > 1 {
+                for idx in 0..download.mirrors.len() {
+                    if download.mirrors[idx].active {
+                        continue;
+                    }
+                    let candidate_url = download.mirrors[idx].url.clone();
+                    let mut cand_items = grabber::probe_url_expanding_with_context(
+                        &self.http_client,
+                        &candidate_url,
+                        Some(&self.cookie_jar),
+                        &providers,
+                        Some(&self.plugin_manager),
+                        Some(&media_opts),
+                    )
+                    .await;
+                    if let Some(cand) = cand_items.pop().filter(|c| c.online) {
+                        for (m_idx, m) in download.mirrors.iter_mut().enumerate() {
+                            m.active = m_idx == idx;
+                        }
+                        download.mirrors[idx].resolved_url = Some(cand.url.clone());
+                        download.mirrors[idx].online = true;
+                        download.mirrors[idx].error = None;
+                        self.db
+                            .rotate_download_mirror(
+                                download.id.clone(),
+                                cand.url.clone(),
+                                cand.total_bytes,
+                                cand.supports_range,
+                                cand.headers.clone(),
+                                download.mirrors.clone(),
+                            )
+                            .await?;
+                        download.url = cand.url.clone();
+                        download.headers = cand.headers.clone();
+                        download.downloaded_bytes = 0;
+                        reprobed = cand;
+                        break;
+                    }
+                }
+            }
             if !reprobed.online {
                 let fail_status = if reprobed.debrid_failed {
                     DownloadStatus::DebridFailed
@@ -864,6 +1019,7 @@ impl CoreEngine {
             eta_secs: compute_eta(download.downloaded_bytes, download.total_bytes, 0),
             status: DownloadStatus::Queued,
             error: None,
+            url: None,
         });
 
         let db = self.db.clone();
@@ -871,6 +1027,8 @@ impl CoreEngine {
         let tx = self.tx.clone();
         let active_map = Arc::clone(&self.active);
         let cookie_jar = Arc::clone(&self.cookie_jar);
+        let debrid_providers = Arc::clone(&self.debrid_providers);
+        let plugin_manager = Arc::clone(&self.plugin_manager);
         let extracting_groups = Arc::clone(&self.extracting_groups);
         let hook_coordinator = Arc::clone(&self.hook_coordinator);
         let mut config = self.config.clone();
@@ -891,6 +1049,8 @@ impl CoreEngine {
                 db,
                 http_client,
                 cookie_jar,
+                debrid_providers,
+                plugin_manager,
                 tx,
                 token,
                 cancel_reason,
@@ -950,6 +1110,7 @@ impl CoreEngine {
                 eta_secs: None,
                 status: DownloadStatus::Paused,
                 error: None,
+                url: None,
             });
         }
 
@@ -987,12 +1148,23 @@ impl CoreEngine {
             eta_secs: None,
             status: DownloadStatus::Removed,
             error: None,
+            url: None,
         });
 
         Ok(())
     }
 
     pub async fn shutdown(&self) {
+        self.folder_watch_cancel.cancel();
+        let watch_handle = self
+            .folder_watch_handle
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(handle) = watch_handle {
+            let _ = handle.await;
+        }
+
         let receivers: Vec<watch::Receiver<bool>> = {
             let guard = self.active.lock().await;
             guard
@@ -1019,6 +1191,8 @@ async fn run_download_task(
     db: Database,
     http_client: HttpClient,
     cookie_jar: Arc<CookieJar>,
+    debrid_providers: Arc<RwLock<Vec<Arc<dyn DebridProvider>>>>,
+    plugin_manager: Arc<PluginManager>,
     tx: broadcast::Sender<ProgressEvent>,
     token: CancellationToken,
     cancel_reason: Arc<AtomicU8>,
@@ -1034,6 +1208,8 @@ async fn run_download_task(
         &db,
         &http_client,
         &cookie_jar,
+        &debrid_providers,
+        &plugin_manager,
         &tx,
         &token,
         &cancel_reason,
@@ -1081,6 +1257,7 @@ async fn run_download_task(
                     eta_secs: None,
                     status: DownloadStatus::Failed,
                     error: Some(err.to_string()),
+                    url: None,
                 });
             }
         }
@@ -1095,6 +1272,8 @@ async fn execute_download(
     db: &Database,
     http_client: &HttpClient,
     cookie_jar: &Arc<CookieJar>,
+    debrid_providers: &Arc<RwLock<Vec<Arc<dyn DebridProvider>>>>,
+    plugin_manager: &Arc<PluginManager>,
     tx: &broadcast::Sender<ProgressEvent>,
     token: &CancellationToken,
     cancel_reason: &Arc<AtomicU8>,
@@ -1123,6 +1302,7 @@ async fn execute_download(
             eta_secs: None,
             status: DownloadStatus::Downloading,
             error: None,
+            url: None,
         });
 
         let media_work_dir = match config.incomplete_dir.as_ref() {
@@ -1164,6 +1344,7 @@ async fn execute_download(
                     eta_secs: None,
                     status: DownloadStatus::Paused,
                     error: None,
+                    url: None,
                 });
             } else if media_work_dir != save_dir {
                 let _ = tokio::fs::remove_dir_all(&media_work_dir).await;
@@ -1203,13 +1384,158 @@ async fn execute_download(
             eta_secs: Some(0),
             status: DownloadStatus::Completed,
             error: None,
+            url: None,
         });
         return Ok(true);
     }
 
     let mut current_download = download.clone();
+    let mut tried_mirrors: HashSet<usize> = HashSet::new();
+    if !current_download.mirrors.is_empty() {
+        let initial_idx = current_download
+            .mirrors
+            .iter()
+            .position(|m| m.active)
+            .unwrap_or(0);
+        tried_mirrors.insert(initial_idx);
+    }
+
+    loop {
+        match execute_download_with_range_fallback(
+            &mut current_download,
+            save_dir,
+            config,
+            db,
+            http_client,
+            tx,
+            token,
+            cancel_reason,
+        )
+        .await
+        {
+            Ok(done) => return Ok(done),
+            Err(err) => {
+                if token.is_cancelled()
+                    || !is_mirror_failover_eligible(&err)
+                    || current_download.mirrors.len() < 2
+                {
+                    return Err(err);
+                }
+
+                let mut rotated = false;
+                let mirror_count = current_download.mirrors.len();
+                let providers = debrid_providers
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let stored = db.get_stored_settings().await.unwrap_or_default();
+                let media_opts = MediaProbeOptions {
+                    force_media: false,
+                    ytdlp_path: stored.ytdlp_path,
+                    ffmpeg_path: stored.ffmpeg_path,
+                    debrid_no_free_fallback: stored.debrid_no_free_fallback,
+                };
+
+                for idx in 0..mirror_count {
+                    if !tried_mirrors.insert(idx) {
+                        continue;
+                    }
+                    if token.is_cancelled() {
+                        return Ok(false);
+                    }
+                    let backup_url = current_download.mirrors[idx].url.clone();
+                    info!(
+                        "mirror failed for {} ({err}); probing backup mirror {} ({})",
+                        current_download.id, idx, backup_url
+                    );
+                    let mut probed_items = grabber::probe_url_expanding_with_context(
+                        http_client,
+                        &backup_url,
+                        Some(cookie_jar),
+                        &providers,
+                        Some(plugin_manager),
+                        Some(&media_opts),
+                    )
+                    .await;
+                    let Some(probed) = probed_items.pop().filter(|p| p.online) else {
+                        warn!(
+                            "backup mirror {backup_url} for {} is offline",
+                            current_download.id
+                        );
+                        continue;
+                    };
+
+                    for (m_idx, m) in current_download.mirrors.iter_mut().enumerate() {
+                        m.active = m_idx == idx;
+                    }
+                    current_download.mirrors[idx].resolved_url = Some(probed.url.clone());
+                    current_download.mirrors[idx].online = true;
+                    current_download.mirrors[idx].error = None;
+                    current_download.url = probed.url.clone();
+                    current_download.total_bytes = probed.total_bytes;
+                    current_download.supports_range = probed.supports_range;
+                    current_download.headers = probed.headers.clone();
+                    current_download.downloaded_bytes = 0;
+                    current_download.error = None;
+
+                    db.rotate_download_mirror(
+                        current_download.id.clone(),
+                        current_download.url.clone(),
+                        current_download.total_bytes,
+                        current_download.supports_range,
+                        current_download.headers.clone(),
+                        current_download.mirrors.clone(),
+                    )
+                    .await?;
+
+                    let _ = tx.send(ProgressEvent {
+                        download_id: current_download.id.clone(),
+                        downloaded_bytes: 0,
+                        total_bytes: current_download.total_bytes,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        status: DownloadStatus::Downloading,
+                        error: None,
+                        url: Some(current_download.url.clone()),
+                    });
+
+                    rotated = true;
+                    break;
+                }
+
+                if !rotated {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+fn is_mirror_failover_eligible(err: &CoreError) -> bool {
+    match err {
+        CoreError::Protocol(_)
+        | CoreError::Http(_)
+        | CoreError::Url(_)
+        | CoreError::InvalidState(_) => true,
+        #[cfg(feature = "browser-tls")]
+        CoreError::Wreq(_) => true,
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_download_with_range_fallback(
+    current_download: &mut Download,
+    save_dir: &Path,
+    config: &CoreConfig,
+    db: &Database,
+    http_client: &HttpClient,
+    tx: &broadcast::Sender<ProgressEvent>,
+    token: &CancellationToken,
+    cancel_reason: &Arc<AtomicU8>,
+) -> CoreResult<bool> {
     match execute_download_once(
-        &current_download,
+        current_download,
         save_dir,
         config,
         db,
@@ -1234,7 +1560,7 @@ async fn execute_download(
             db.replace_chunks(current_download.id.clone(), Vec::new())
                 .await?;
             execute_download_once(
-                &current_download,
+                current_download,
                 save_dir,
                 config,
                 db,
@@ -1296,6 +1622,7 @@ async fn execute_download_once(
             eta_secs: Some(0),
             status: DownloadStatus::Completed,
             error: None,
+            url: None,
         });
         return Ok(true);
     }
@@ -1317,6 +1644,7 @@ async fn execute_download_once(
         eta_secs: compute_eta(initial_downloaded, download.total_bytes, 0),
         status: DownloadStatus::Downloading,
         error: None,
+        url: None,
     });
 
     let live_chunks: Vec<LiveChunkState> = chunk_records
@@ -1435,6 +1763,7 @@ async fn execute_download_once(
                     eta_secs,
                     status: DownloadStatus::Downloading,
                     error: None,
+                    url: None,
                 });
 
                 if tick_count.is_multiple_of(config.persist_every_ticks.max(1)) {
@@ -1496,6 +1825,7 @@ async fn execute_download_once(
                 eta_secs: None,
                 status: DownloadStatus::Paused,
                 error: None,
+                url: None,
             });
         }
         return Ok(false);
@@ -1546,6 +1876,7 @@ async fn execute_download_once(
         eta_secs: Some(0),
         status: DownloadStatus::Completed,
         error: None,
+        url: None,
     });
 
     Ok(true)
@@ -1638,6 +1969,7 @@ async fn maybe_trigger_extraction(
         eta_secs: Some(0),
         status: DownloadStatus::Extracting,
         error: None,
+        url: None,
     });
 
     let mut explicit_passwords = db
@@ -1716,6 +2048,7 @@ async fn maybe_trigger_extraction(
                 eta_secs: Some(0),
                 status: DownloadStatus::Extracted,
                 error: None,
+                url: None,
             });
             extracted_ok = true;
         }
@@ -1739,6 +2072,7 @@ async fn maybe_trigger_extraction(
                 eta_secs: None,
                 status: DownloadStatus::ExtractFailed,
                 error: Some(msg),
+                url: None,
             });
         }
     }
@@ -2249,40 +2583,78 @@ async fn promote_file_atomically(src: &Path, dst: &Path) -> CoreResult<()> {
     }
 }
 
+fn account_to_view(record: &DebridAccountRecord) -> DebridAccountView {
+    DebridAccountView {
+        id: record.id.clone(),
+        provider: record.provider.clone(),
+        provider_label: debrid_display_name(&record.provider).to_string(),
+        hint: mask_secret_hint(&record.api_key),
+        enabled: record.enabled,
+        priority: record.priority,
+        created_at: record.created_at,
+    }
+}
+
 fn build_debrid_providers(
-    client: &reqwest::Client,
+    http_client: &HttpClient,
     settings: &StoredSettings,
+    accounts: &[DebridAccountRecord],
 ) -> Vec<Arc<dyn DebridProvider>> {
+    let mut keys: HashMap<&'static str, String> = HashMap::new();
+    for (provider, maybe_key) in [
+        ("real_debrid", settings.real_debrid_key.as_deref()),
+        ("torbox", settings.torbox_key.as_deref()),
+        ("alldebrid", settings.alldebrid_key.as_deref()),
+        ("premiumize", settings.premiumize_key.as_deref()),
+        ("offcloud", settings.offcloud_key.as_deref()),
+        ("debrid_link", settings.debrid_link_key.as_deref()),
+    ] {
+        if let Some(k) = maybe_key.map(str::trim).filter(|s| !s.is_empty()) {
+            keys.insert(provider, k.to_string());
+        }
+    }
+
+    for acc in accounts {
+        if let Some(canonical) = crate::debrid::normalize_debrid_id(&acc.provider) {
+            if !acc.enabled {
+                keys.remove(canonical);
+            } else if !acc.api_key.trim().is_empty() {
+                keys.insert(canonical, acc.api_key.trim().to_string());
+            }
+        }
+    }
+
+    let mut ordered_ids = parse_debrid_priority(&settings.debrid_priority);
+    for &canonical in ALL_DEBRID_PROVIDERS {
+        if !ordered_ids.contains(&canonical) {
+            ordered_ids.push(canonical);
+        }
+    }
+
+    let std_client = http_client.standard_client();
     let mut providers: Vec<Arc<dyn DebridProvider>> = Vec::new();
-    for provider_id in parse_debrid_priority(&settings.debrid_priority) {
+    for provider_id in ordered_ids {
+        let Some(key) = keys.get(provider_id) else {
+            continue;
+        };
         match provider_id {
             "real_debrid" => {
-                if let Some(ref rd_key) = settings.real_debrid_key {
-                    if !rd_key.trim().is_empty() {
-                        providers.push(Arc::new(RealDebridProvider::new(
-                            client.clone(),
-                            rd_key.trim(),
-                        )));
-                    }
-                }
+                providers.push(Arc::new(RealDebridProvider::new(std_client.clone(), key)));
             }
             "torbox" => {
-                if let Some(ref tb_key) = settings.torbox_key {
-                    if !tb_key.trim().is_empty() {
-                        providers
-                            .push(Arc::new(TorBoxProvider::new(client.clone(), tb_key.trim())));
-                    }
-                }
+                providers.push(Arc::new(TorBoxProvider::new(std_client.clone(), key)));
             }
             "alldebrid" => {
-                if let Some(ref ad_key) = settings.alldebrid_key {
-                    if !ad_key.trim().is_empty() {
-                        providers.push(Arc::new(AllDebridProvider::new(
-                            client.clone(),
-                            ad_key.trim(),
-                        )));
-                    }
-                }
+                providers.push(Arc::new(AllDebridProvider::new(std_client.clone(), key)));
+            }
+            "premiumize" => {
+                providers.push(Arc::new(PremiumizeProvider::new(http_client.clone(), key)));
+            }
+            "offcloud" => {
+                providers.push(Arc::new(OffcloudProvider::new(http_client.clone(), key)));
+            }
+            "debrid_link" => {
+                providers.push(Arc::new(DebridLinkProvider::new(http_client.clone(), key)));
             }
             _ => {}
         }
@@ -2303,6 +2675,28 @@ fn mask_secret_hint(secret: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::{header, HeaderMap, Method};
+    use axum::response::Response;
+    use axum::routing::any;
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    struct TempCoreDir(PathBuf);
+
+    impl TempCoreDir {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("winchr_dl_{prefix}_{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempCoreDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn resolves_config_dir_for_db_paths() {
@@ -2316,5 +2710,155 @@ mod tests {
             Some(PathBuf::from("."))
         );
         assert_eq!(CoreConfig::config_dir_for_db(Path::new(":memory:")), None);
+    }
+
+    #[tokio::test]
+    async fn automatic_mirror_failover_switches_to_backup_on_404() {
+        let payload: Vec<u8> = (0..12_288).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        let payload_arc = Arc::new(payload.clone());
+        let fail_primary = Arc::new(AtomicBool::new(false));
+        let fail_clone = Arc::clone(&fail_primary);
+        let p1 = Arc::clone(&payload_arc);
+
+        let primary_app = Router::new().route(
+            "/Game.Part01.rar",
+            any(move |method: Method| {
+                let fail = Arc::clone(&fail_clone);
+                let p = Arc::clone(&p1);
+                async move {
+                    if fail.load(Ordering::Acquire) {
+                        return Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, p.len().to_string())
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .body(if method == Method::HEAD {
+                            Body::empty()
+                        } else {
+                            Body::from(p.as_ref().clone())
+                        })
+                        .unwrap()
+                }
+            }),
+        );
+
+        let p2 = Arc::clone(&payload_arc);
+        let secondary_app = Router::new().route(
+            "/Game_Part01.rar",
+            any(move |method: Method, headers: HeaderMap| {
+                let p = Arc::clone(&p2);
+                async move {
+                    let total = p.len() as u64;
+                    if method == Method::HEAD {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_LENGTH, total.to_string())
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    if let Some(range_hdr) =
+                        headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+                            let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", ""));
+                            let start: u64 = s_str.parse().unwrap_or(0);
+                            let end: u64 = e_str.parse::<u64>().unwrap_or(total - 1).min(total - 1);
+                            let slice = p[start as usize..=end as usize].to_vec();
+                            return Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {start}-{end}/{total}"),
+                                )
+                                .header(header::CONTENT_LENGTH, slice.len().to_string())
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .body(Body::from(slice))
+                                .unwrap();
+                        }
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, total.to_string())
+                        .body(Body::from(p.as_ref().clone()))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = l1.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(l1, primary_app).await.unwrap();
+        });
+
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = l2.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(l2, secondary_app).await.unwrap();
+        });
+
+        let tmp = TempCoreDir::new("mirror_failover");
+        let save_dir = tmp.0.join("downloads");
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: save_dir.clone(),
+            default_chunks: 4,
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        let pkg = engine
+            .grab_urls(
+                vec![
+                    format!("http://{addr1}/Game.Part01.rar"),
+                    format!("http://{addr2}/Game_Part01.rar"),
+                ],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pkg.downloads.len(), 1);
+        assert_eq!(pkg.downloads[0].mirrors.len(), 2);
+        let dl_id = pkg.downloads[0].id.clone();
+
+        // Primary goes 404 right when download starts; downloader must rotate to secondary mirror.
+        fail_primary.store(true, Ordering::Release);
+        let mut rx = engine.subscribe();
+        engine.start_download(&dl_id).await.unwrap();
+
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for mirror failover download"),
+                ev = rx.recv() => {
+                    if let Ok(ev) = ev {
+                        if ev.download_id == dl_id && ev.status == DownloadStatus::Completed {
+                            break;
+                        } else if ev.download_id == dl_id && ev.status == DownloadStatus::Failed {
+                            panic!("download failed instead of rotating mirror: {:?}", ev.error);
+                        }
+                    }
+                }
+            }
+        }
+
+        let pkgs = engine.list_packages().await.unwrap();
+        let finished = &pkgs[0].downloads[0];
+        assert_eq!(finished.status, DownloadStatus::Completed);
+        assert_eq!(finished.url, format!("http://{addr2}/Game_Part01.rar"));
+        assert!(!finished.mirrors[0].active);
+        assert!(finished.mirrors[1].active);
+        assert_eq!(
+            std::fs::read(save_dir.join(&finished.filename)).unwrap(),
+            payload
+        );
     }
 }

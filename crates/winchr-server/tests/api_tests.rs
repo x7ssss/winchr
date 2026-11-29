@@ -1058,3 +1058,427 @@ async fn session_token_file_lifecycle_and_roundtrip() {
     let _ = tx2.send(());
     serve_handle2.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn extension_origin_auth_cnl_forward_and_watch_dir_settings() {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use base64::Engine;
+
+    let mock_router = Router::new().route(
+        "/{*path}",
+        any(|method: Method| async move {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_LENGTH, "16")
+                .header(header::ACCEPT_RANGES, "bytes");
+            if method == Method::HEAD {
+                return builder.body(Body::empty()).unwrap();
+            }
+            builder = builder.header(header::CONTENT_TYPE, "application/octet-stream");
+            builder.body(Body::from("0123456789abcdef")).unwrap()
+        }),
+    );
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(mock_listener, mock_router).await.unwrap();
+    });
+
+    let tmp = TestTempDir::new("ext_cnl");
+    let save_dir = tmp.0.join("downloads");
+    let watch_dir = tmp.0.join("watch");
+    let engine = Arc::new(
+        CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: save_dir,
+            ..CoreConfig::default()
+        })
+        .unwrap(),
+    );
+
+    let bound = winchr_server::bind(
+        Arc::clone(&engine),
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            enable_cnl: false,
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let api_addr = bound.addr;
+    let token = bound.api_token().to_string();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = bound
+            .serve(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let client = reqwest::Client::new();
+    let chrome_origin = "chrome-extension://abcdefghijklmnop";
+    let firefox_origin = "moz-extension://12345678-1234-1234-1234-1234567890ab";
+
+    // Build encrypted Click'n'Load payload
+    let hex_key = "fedcba9876543210fedcba9876543210";
+    let key_bytes: [u8; 16] = [
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+        0x10,
+    ];
+    let cnl_plain = format!("http://{mock_addr}/ext-cnl.zip\n").into_bytes();
+    let mut cnl_buf = vec![0u8; cnl_plain.len() + 16];
+    cnl_buf[..cnl_plain.len()].copy_from_slice(&cnl_plain);
+    type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+    let ct = Aes128CbcEnc::new(&key_bytes.into(), &key_bytes.into())
+        .encrypt_padded_mut::<Pkcs7>(&mut cnl_buf, cnl_plain.len())
+        .unwrap();
+    let crypted_b64 = base64::engine::general_purpose::STANDARD.encode(ct);
+    let jk_fn = format!("function f(){{ return '{hex_key}';}}");
+
+    // 1. chrome-extension:// WITHOUT Bearer token is rejected (401)
+    let no_tok_grab = client
+        .post(format!("http://{api_addr}/api/grab"))
+        .header(header::ORIGIN, chrome_origin)
+        .json(&serde_json::json!({ "urls": [format!("http://{mock_addr}/a.zip")] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tok_grab.status(), StatusCode::UNAUTHORIZED);
+
+    let no_tok_cnl = client
+        .post(format!("http://{api_addr}/api/cnl/forward"))
+        .header(header::ORIGIN, chrome_origin)
+        .json(&serde_json::json!({ "crypted": crypted_b64, "jk": jk_fn }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_tok_cnl.status(), StatusCode::UNAUTHORIZED);
+
+    // X-Winchr-Token alone (without Authorization: Bearer) is rejected for extension origins
+    let custom_hdr_only = client
+        .post(format!("http://{api_addr}/api/grab"))
+        .header(header::ORIGIN, chrome_origin)
+        .header("X-Winchr-Token", &token)
+        .json(&serde_json::json!({ "urls": [format!("http://{mock_addr}/a.zip")] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(custom_hdr_only.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. https://evil.example is still rejected (403) even with valid Bearer token
+    let evil_grab = client
+        .post(format!("http://{api_addr}/api/grab"))
+        .bearer_auth(&token)
+        .header(header::ORIGIN, "https://evil.example")
+        .json(&serde_json::json!({ "urls": [format!("http://{mock_addr}/a.zip")] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_grab.status(), StatusCode::FORBIDDEN);
+
+    let evil_cnl = client
+        .post(format!("http://{api_addr}/api/cnl/forward"))
+        .bearer_auth(&token)
+        .header(header::ORIGIN, "https://evil.example")
+        .json(&serde_json::json!({ "crypted": crypted_b64, "jk": jk_fn }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_cnl.status(), StatusCode::FORBIDDEN);
+
+    // 3. chrome-extension:// WITH valid Bearer token is allowed on /api/grab & /api/auth/check
+    let auth_check_ok = client
+        .get(format!("http://{api_addr}/api/auth/check"))
+        .bearer_auth(&token)
+        .header(header::ORIGIN, chrome_origin)
+        .header("Sec-Fetch-Site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_check_ok.status(), StatusCode::OK);
+    assert_eq!(
+        auth_check_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some(chrome_origin)
+    );
+
+    let ext_grab_ok = client
+        .post(format!("http://{api_addr}/api/grab"))
+        .bearer_auth(&token)
+        .header(header::ORIGIN, chrome_origin)
+        .header("Sec-Fetch-Site", "cross-site")
+        .json(&serde_json::json!({
+            "urls": [format!("http://{mock_addr}/from-ext.bin")],
+            "package_name": "Extension Tab",
+            "auto_start": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_grab_ok.status(), StatusCode::CREATED);
+    assert_eq!(
+        ext_grab_ok
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some(chrome_origin)
+    );
+
+    // 4. POST /api/cnl/forward from chrome-extension:// and moz-extension:// works with Bearer token
+    let preflight = client
+        .request(
+            Method::OPTIONS,
+            format!("http://{api_addr}/api/cnl/forward"),
+        )
+        .header(header::ORIGIN, firefox_origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some(firefox_origin)
+    );
+
+    let ext_cnl_ok = client
+        .post(format!("http://{api_addr}/api/cnl/forward"))
+        .bearer_auth(&token)
+        .header(header::ORIGIN, chrome_origin)
+        .json(&serde_json::json!({
+            "crypted": crypted_b64,
+            "jk": jk_fn,
+            "passwords": ["cnl-pw-1"],
+            "source": "Remote CNL"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_cnl_ok.status(), StatusCode::CREATED);
+    let cnl_pkg: PackageWithDownloads = ext_cnl_ok.json().await.unwrap();
+    assert_eq!(cnl_pkg.package.name, "Remote CNL");
+    assert_eq!(
+        cnl_pkg.package.explicit_passwords,
+        vec!["cnl-pw-1".to_string()]
+    );
+    assert_eq!(cnl_pkg.downloads[0].filename, "ext-cnl.zip");
+    assert_eq!(cnl_pkg.downloads[0].status, DownloadStatus::Grabbed);
+
+    // 5. watch_dir exposed on GET /api/settings and POST /api/settings
+    let watch_dir_str = watch_dir.to_string_lossy().into_owned();
+    let set_resp = client
+        .post(format!("http://{api_addr}/api/settings"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "watch_dir": watch_dir_str,
+            "watch_interval_secs": 3
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), StatusCode::OK);
+    let view: serde_json::Value = set_resp.json().await.unwrap();
+    assert_eq!(view["watch_dir"], watch_dir.to_string_lossy().as_ref());
+    assert_eq!(view["watch_interval_secs"], 3);
+    assert!(watch_dir.is_dir());
+
+    let _ = tx.send(());
+}
+
+#[tokio::test]
+async fn debrid_accounts_and_mirror_merge_split_endpoints() {
+    let make_host_app = |route_path: &'static str, payload: &'static [u8]| {
+        Router::new().route(
+            route_path,
+            any(move |method: Method| async move {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, payload.len().to_string())
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(if method == Method::HEAD {
+                        Body::empty()
+                    } else {
+                        Body::from(payload.to_vec())
+                    })
+                    .unwrap()
+            }),
+        )
+    };
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = l1.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l1, make_host_app("/Game.Part01.rar", b"mirror-bytes-one"))
+            .await
+            .unwrap();
+    });
+
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l2, make_host_app("/Game_Part01.rar", b"mirror-bytes-two"))
+            .await
+            .unwrap();
+    });
+
+    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr3 = l3.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            l3,
+            make_host_app("/CompletelyOther.rar", b"other-bytes-xyz"),
+        )
+        .await
+        .unwrap();
+    });
+
+    let tmp = TestTempDir::new("mirrors_debrid");
+    let engine = Arc::new(
+        CoreEngine::new(CoreConfig {
+            db_path: tmp.0.join("winchr.db"),
+            default_save_dir: tmp.0.join("downloads"),
+            ..CoreConfig::default()
+        })
+        .unwrap(),
+    );
+    let bound = winchr_server::bind(
+        Arc::clone(&engine),
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let api_addr = bound.addr;
+    let token = bound.api_token().to_string();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = bound
+            .serve(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. /api/debrid/accounts CRUD with Premiumize, Offcloud, Debrid-Link (raw key never leaked)
+    for (provider, key, expected_id, expected_hint) in [
+        ("premiumize", "pm_token_abcd", "premiumize", "****abcd"),
+        ("offcloud", "oc_token_efgh", "offcloud", "****efgh"),
+        ("debrid-link", "dl_token_ijkl", "debrid_link", "****ijkl"),
+    ] {
+        let resp = client
+            .post(format!("http://{api_addr}/api/debrid/accounts"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "provider": provider, "api_key": key }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let body_text = resp.text().await.unwrap();
+        assert!(
+            !body_text.contains(key),
+            "raw API key must never be returned"
+        );
+        let acc: serde_json::Value = serde_json::from_str(&body_text).unwrap();
+        assert_eq!(acc["provider"], expected_id);
+        assert_eq!(acc["hint"], expected_hint);
+    }
+
+    let list_acc: Vec<serde_json::Value> = client
+        .get(format!("http://{api_addr}/api/debrid/accounts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_acc.len(), 3);
+
+    let del_acc = client
+        .delete(format!(
+            "http://{api_addr}/api/debrid/accounts/{}",
+            list_acc[0]["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_acc.status(), StatusCode::OK);
+
+    // 2. Auto-mirror collapsing on POST /api/grab + /api/grab/mirrors/split + /api/grab/mirrors/merge
+    let grab_resp = client
+        .post(format!("http://{api_addr}/api/grab"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "urls": [
+                format!("http://{addr1}/Game.Part01.rar"),
+                format!("http://{addr2}/Game_Part01.rar"),
+                format!("http://{addr3}/CompletelyOther.rar")
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(grab_resp.status(), StatusCode::CREATED);
+    let pkg: PackageWithDownloads = grab_resp.json().await.unwrap();
+    assert_eq!(
+        pkg.downloads.len(),
+        2,
+        "Game.Part01 and Game_Part01 should auto-collapse"
+    );
+    let mirrored_id = pkg.downloads[0].id.clone();
+    assert_eq!(pkg.downloads[0].mirrors.len(), 2);
+    let other_id = pkg.downloads[1].id.clone();
+    assert!(pkg.downloads[1].mirrors.is_empty());
+
+    // Split mirrored entry back into two separate candidates
+    let split_resp = client
+        .post(format!("http://{api_addr}/api/grab/mirrors/split"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "download_id": mirrored_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(split_resp.status(), StatusCode::OK);
+    let split_pkg: PackageWithDownloads = split_resp.json().await.unwrap();
+    assert_eq!(split_pkg.downloads.len(), 3);
+    assert!(split_pkg.downloads.iter().all(|d| d.mirrors.is_empty()));
+
+    // Force-merge first candidate and the other candidate manually
+    let merge_resp = client
+        .post(format!("http://{api_addr}/api/grab/mirrors/merge"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "download_ids": [mirrored_id, other_id]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(merge_resp.status(), StatusCode::OK);
+    let merged_dl: winchr_core::Download = merge_resp.json().await.unwrap();
+    assert_eq!(merged_dl.mirrors.len(), 2);
+
+    let pkgs_after: Vec<PackageWithDownloads> = client
+        .get(format!("http://{api_addr}/api/packages"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pkgs_after[0].downloads.len(), 2);
+
+    let _ = tx.send(());
+}

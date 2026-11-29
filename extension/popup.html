@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>winchr</title>
+  <style>
+    :root {
+      --bg: #0e0e10;
+      --panel: #161619;
+      --panel-hover: #1d1d22;
+      --border: #26262b;
+      --text: #e4e4e7;
+      --muted: #8a8a93;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #22c55e;
+      --err: #ef4444;
+      --warn: #eab308;
+    }
+
+    * {
+      box-sizing: border-box;
+      outline: none;
+    }
+
+    :focus-visible {
+      outline: 1px solid var(--accent);
+      outline-offset: 1px;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 340px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 12.5px;
+      line-height: 1.4;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      font-size: 13px;
+      letter-spacing: 0.01em;
+    }
+
+    .version {
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+    }
+
+    .body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    label {
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 500;
+    }
+
+    .text-input {
+      width: 100%;
+      height: 34px;
+      padding: 0 9px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      font-size: 12.5px;
+    }
+
+    .text-input:focus {
+      border-color: var(--accent);
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 0;
+      color: var(--text);
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .checkbox-row input {
+      accent-color: var(--accent);
+      cursor: pointer;
+      margin: 0;
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .btn {
+      flex: 1 1 0;
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--panel-hover);
+    }
+
+    .btn:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    .status-box {
+      padding: 8px 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      font-size: 11.5px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+
+    .status-box.ok {
+      color: var(--ok);
+      border-color: #1f3d2b;
+    }
+
+    .status-box.err {
+      color: var(--err);
+      border-color: #452121;
+    }
+
+    .status-box.warn {
+      color: var(--warn);
+      border-color: #3f3518;
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="13" height="13" rx="2" stroke="#3b82f6" stroke-width="1.5" />
+        <path d="M8 4.2V10.2M5.5 7.9L8 10.5L10.5 7.9M4.8 12.2H11.2" stroke="#e4e4e7" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <span>winchr</span>
+    </div>
+    <span class="version">v0.2</span>
+  </header>
+
+  <main class="body">
+    <div class="field">
+      <label for="server-url">Server URL</label>
+      <input type="text" id="server-url" class="text-input mono" placeholder="http://127.0.0.1:8080" spellcheck="false" autocomplete="off" />
+    </div>
+
+    <div class="field">
+      <label for="api-token">API Token</label>
+      <input type="password" id="api-token" class="text-input mono" placeholder="Paste session token or WINCHR_API_TOKEN" autocomplete="off" />
+    </div>
+
+    <label class="checkbox-row">
+      <input type="checkbox" id="cnl-forward" />
+      <span>Forward Click'n'Load to remote winchr</span>
+    </label>
+
+    <div class="actions">
+      <button type="button" id="save-btn" class="btn">Save</button>
+      <button type="button" id="test-btn" class="btn btn-primary">Test Connection</button>
+    </div>
+
+    <div id="status-box" class="status-box">Not tested</div>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

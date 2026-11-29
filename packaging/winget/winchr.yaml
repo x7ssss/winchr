@@ -3,7 +3,7 @@
 # Before submitting to winget-pkgs, update InstallerUrl and InstallerSha256 from SHA256SUMS.txt.
 
 PackageIdentifier: winchr.winchr
-PackageVersion: 0.1.0
+PackageVersion: 0.2.0
 PackageLocale: en-US
 Publisher: winchr contributors
 PublisherUrl: https://github.com/x7ssss/winchr
@@ -14,9 +14,11 @@ License: GPL-3.0-only
 ShortDescription: Native, auditable download manager written in Rust without Java or adware.
 Description: >-
   winchr is a lightweight download manager with a segmented HTTP downloader,
-  SQLite crash recovery, LinkGrabber, Debrid API support (Real-Debrid, TorBox, AllDebrid),
-  Netscape cookies.txt import, sandboxed Lua hoster plugins, Packagizer regex rules,
-  post-processing hooks, and automatic archive extraction.
+  SQLite crash recovery, LinkGrabber, Debrid API support (Real-Debrid, TorBox,
+  AllDebrid, Premiumize, Offcloud, Debrid-Link), smart mirror deduplication and
+  failover, FolderWatch ingestion, Netscape cookies.txt import, sandboxed Lua
+  hoster plugins, Packagizer regex rules, post-processing hooks, and automatic
+  archive extraction.
 Tags:
   - download-manager
   - downloader
@@ -27,5 +29,5 @@ ManifestVersion: 1.9.0
 Installers:
   - Architecture: x64
     InstallerType: nullsoft
-    InstallerUrl: https://github.com/x7ssss/winchr/releases/download/v0.1.0/winchr_0.1.0_x64-setup.exe
+    InstallerUrl: https://github.com/x7ssss/winchr/releases/download/v0.2.0/winchr_0.2.0_x64-setup.exe
     InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT

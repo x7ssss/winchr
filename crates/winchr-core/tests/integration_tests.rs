@@ -13,10 +13,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use uuid::Uuid;
 use winchr_core::{
-    grabber, AllDebridProvider, CookieJar, CoreConfig, CoreEngine, Database, DebridProvider,
-    DownloadPriority, DownloadStatus, HookEvent, HookInput, HookType, HttpClient,
-    PackagizerRuleInput, RealDebridProvider, RuleActions, RuleConditions, SettingsUpdate,
-    TlsProfile, TorBoxProvider,
+    grabber, AllDebridProvider, CookieJar, CoreConfig, CoreEngine, Database, DebridAccountInput,
+    DebridLinkProvider, DebridProvider, DownloadPriority, DownloadStatus, HookEvent, HookInput,
+    HookType, HttpClient, OffcloudProvider, PackagizerRuleInput, PremiumizeProvider,
+    RealDebridProvider, RuleActions, RuleConditions, SettingsUpdate, TlsProfile, TorBoxProvider,
 };
 
 struct TestTempDir(PathBuf);
@@ -51,6 +51,7 @@ struct MockServerState {
 async fn start_mock_server(state: MockServerState) -> SocketAddr {
     let app = Router::new()
         .route("/file.bin", any(serve_range_file))
+        .route("/flat.bin", any(serve_range_file))
         .route("/encoded", any(serve_disposition_file))
         .route("/missing.bin", any(|| async { StatusCode::NOT_FOUND }))
         .with_state(state);
@@ -305,7 +306,7 @@ async fn segmented_download_4_chunks_and_single_chunk_fallback() {
         .grab_urls(
             vec![
                 format!("http://{range_addr}/file.bin"),
-                format!("http://{flat_addr}/file.bin"),
+                format!("http://{flat_addr}/flat.bin"),
             ],
             Some("TestPkg".to_string()),
             None,
@@ -1340,4 +1341,197 @@ async fn segmented_download_retries_transient_429_rate_limits() {
         std::fs::read(save_dir.join(&pkg.downloads[0].filename)).unwrap(),
         *payload
     );
+}
+
+#[tokio::test]
+async fn expanded_debrid_providers_failover_and_debrid_accounts_persist() {
+    let direct_payload = Arc::new(make_test_payload(4096));
+    let direct_clone = Arc::clone(&direct_payload);
+
+    let host_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host_addr = host_listener.local_addr().unwrap();
+
+    let app = Router::new()
+        .route(
+            "/pm/services/list",
+            get(|| async {
+                Json(serde_json::json!({
+                    "status": "success",
+                    "directdl": ["hoster.example"]
+                }))
+            }),
+        )
+        .route(
+            "/pm/transfer/directdl",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "status": "error",
+                        "message": "premiumize out of fairuse"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/oc/sites",
+            get(|| async { Json(serde_json::json!(["hoster.example"])) }),
+        )
+        .route(
+            "/oc/instant",
+            post(|| async { Json(serde_json::json!({ "not_available": true })) }),
+        )
+        .route(
+            "/dl/downloader/hosts",
+            get(|| async {
+                Json(serde_json::json!({
+                    "success": true,
+                    "value": [{ "name": "hoster", "domains": ["hoster.example"] }]
+                }))
+            }),
+        )
+        .route(
+            "/dl/downloader/add",
+            post(move || async move {
+                Json(serde_json::json!({
+                    "success": true,
+                    "value": {
+                        "name": "failover_ok.bin",
+                        "downloadUrl": format!("http://{host_addr}/cdn/failover_ok.bin"),
+                        "size": 4096
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/cdn/failover_ok.bin",
+            any(move |method: Method| {
+                let p = Arc::clone(&direct_clone);
+                async move {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_LENGTH, p.len().to_string())
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .body(if method == Method::HEAD {
+                            Body::empty()
+                        } else {
+                            Body::from(p.as_ref().clone())
+                        })
+                        .unwrap()
+                }
+            }),
+        );
+
+    tokio::spawn(async move {
+        axum::serve(host_listener, app).await.unwrap();
+    });
+
+    let http =
+        HttpClient::with_standard(reqwest::Client::new(), Arc::new(CookieJar::default())).unwrap();
+    let pm: Arc<dyn DebridProvider> = Arc::new(PremiumizeProvider::with_base_url(
+        http.clone(),
+        "pm_k",
+        format!("http://{host_addr}/pm"),
+    ));
+    let oc: Arc<dyn DebridProvider> = Arc::new(OffcloudProvider::with_base_url(
+        http.clone(),
+        "oc_k",
+        format!("http://{host_addr}/oc"),
+    ));
+    let dl: Arc<dyn DebridProvider> = Arc::new(DebridLinkProvider::with_base_url(
+        http.clone(),
+        "dl_k",
+        format!("http://{host_addr}/dl"),
+    ));
+
+    let providers = vec![pm, oc, dl];
+    let probed = grabber::probe_urls_with_context(
+        &http,
+        &["https://hoster.example/file/abc".to_string()],
+        None,
+        &providers,
+        None,
+        Some(&grabber::MediaProbeOptions {
+            debrid_no_free_fallback: true,
+            ..grabber::MediaProbeOptions::default()
+        }),
+    )
+    .await;
+    assert_eq!(probed.len(), 1);
+    assert!(probed[0].online);
+    assert!(!probed[0].debrid_failed);
+    assert_eq!(
+        probed[0].url,
+        format!("http://{host_addr}/cdn/failover_ok.bin")
+    );
+    assert_eq!(probed[0].filename, "failover_ok.bin");
+    assert_eq!(
+        probed[0].source_url.as_deref(),
+        Some("https://hoster.example/file/abc")
+    );
+
+    // Verify SQLite debrid_accounts table persistence across CoreEngine restarts
+    let tmp = TestTempDir::new("debrid_accounts");
+    let db_path = tmp.path().join("winchr.db");
+    let save_dir = tmp.path().join("downloads");
+    {
+        let engine = CoreEngine::new(CoreConfig {
+            db_path: db_path.clone(),
+            default_save_dir: save_dir.clone(),
+            ..CoreConfig::default()
+        })
+        .unwrap();
+
+        let acc_pm = engine
+            .upsert_debrid_account(DebridAccountInput {
+                provider: "premiumize".to_string(),
+                api_key: "pm_secret_1111".to_string(),
+                enabled: true,
+                priority: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(acc_pm.provider, "premiumize");
+        assert_eq!(acc_pm.hint, "****1111");
+
+        let acc_oc = engine
+            .upsert_debrid_account(DebridAccountInput {
+                provider: "offcloud".to_string(),
+                api_key: "oc_secret_2222".to_string(),
+                enabled: true,
+                priority: 5,
+            })
+            .await
+            .unwrap();
+        assert_eq!(acc_oc.provider, "offcloud");
+
+        let acc_dl = engine
+            .upsert_debrid_account(DebridAccountInput {
+                provider: "debrid-link".to_string(),
+                api_key: "dl_secret_3333".to_string(),
+                enabled: true,
+                priority: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(acc_dl.provider, "debrid_link");
+
+        let view = engine.get_settings().await.unwrap();
+        assert!(view.premiumize_configured);
+        assert!(view.offcloud_configured);
+        assert!(view.debrid_link_configured);
+        assert_eq!(view.debrid_accounts.len(), 3);
+    }
+
+    let engine2 = CoreEngine::new(CoreConfig {
+        db_path,
+        default_save_dir: save_dir,
+        ..CoreConfig::default()
+    })
+    .unwrap();
+    let reloaded = engine2.list_debrid_accounts().await.unwrap();
+    assert_eq!(reloaded.len(), 3);
+    assert_eq!(reloaded[0].provider, "premiumize");
+    assert_eq!(reloaded[1].provider, "offcloud");
+    assert_eq!(reloaded[2].provider, "debrid_link");
 }

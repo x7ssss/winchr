@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, COOKIE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, COOKIE};
 use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -214,6 +215,28 @@ impl<'a> HttpRequestBuilder<'a> {
         self
     }
 
+    pub fn bearer_auth(self, token: &str) -> Self {
+        self.header("Authorization", format!("Bearer {token}"))
+    }
+
+    pub fn form_pairs(self, pairs: &[(&str, &str)]) -> Self {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in pairs {
+            ser.append_pair(k, v);
+        }
+        let encoded = ser.finish();
+        self.header(CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded")
+            .body(encoded.into_bytes())
+    }
+
+    pub fn json_body<T: Serialize + ?Sized>(self, payload: &T) -> CoreResult<Self> {
+        let bytes =
+            serde_json::to_vec(payload).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        Ok(self
+            .header(CONTENT_TYPE.as_str(), "application/json")
+            .body(bytes))
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -411,6 +434,12 @@ impl HttpResponse {
             #[cfg(feature = "browser-tls")]
             InnerResponse::Wreq(resp) => Ok(resp.text().await?),
         }
+    }
+
+    pub async fn json<T: DeserializeOwned>(self) -> CoreResult<T> {
+        let body = self.text().await?;
+        serde_json::from_str(&body)
+            .map_err(|e| CoreError::Protocol(format!("invalid JSON response: {e}")))
     }
 
     pub fn bytes_stream(self) -> Pin<Box<dyn Stream<Item = CoreResult<Bytes>> + Send>> {

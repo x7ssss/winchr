@@ -196,6 +196,7 @@ pub async fn probe_url_expanding_with_context(
                         if let Ok(direct_parsed) = Url::parse(unrestricted.direct_url.trim()) {
                             let mut probed =
                                 probe_http_direct(client, &direct_parsed, cookie_jar, None).await;
+                            probed.source_url = Some(parsed.to_string());
                             if let Some(debrid_name) = unrestricted.filename {
                                 let clean = sanitize_filename(&debrid_name);
                                 if !clean.is_empty()
@@ -282,6 +283,7 @@ pub async fn probe_url_expanding_with_context(
                     let mut probed =
                         probe_http_direct(client, &link_url, cookie_jar, link.headers.as_ref())
                             .await;
+                    probed.source_url = Some(parsed.to_string());
                     if let Some(plugin_name) = link.filename {
                         let clean = sanitize_filename(&plugin_name);
                         if !clean.is_empty()
@@ -495,8 +497,10 @@ fn make_probed(
     online: bool,
     error: Option<String>,
 ) -> ProbedUrl {
+    let source_url = Some(url.clone());
     ProbedUrl {
         url,
+        source_url,
         filename,
         total_bytes,
         supports_range,
@@ -507,6 +511,7 @@ fn make_probed(
         is_media: false,
         media_formats: Vec::new(),
         selected_format: None,
+        mirrors: Vec::new(),
     }
 }
 

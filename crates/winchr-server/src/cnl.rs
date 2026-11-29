@@ -90,41 +90,53 @@ async fn addcrypted2(State(state): State<Arc<AppState>>, body: Bytes) -> Respons
         return cors_response(StatusCode::BAD_REQUEST, "missing crypted or jk");
     };
 
-    let urls = match decrypt_cnl_payload(&crypted_val, &jk_val) {
-        Ok(urls) => urls,
-        Err(err) => {
-            warn!("Click'n'Load decryption failed: {err}");
-            return cors_response(StatusCode::BAD_REQUEST, &err);
-        }
-    };
-
-    if urls.is_empty() {
-        warn!("Click'n'Load payload decrypted cleanly but contained no valid HTTP(S) URLs");
-        return cors_response(StatusCode::BAD_REQUEST, "no valid URLs found");
-    }
-
-    let pkg_name = source.as_deref().and_then(sanitize_cnl_package_name);
-
-    let url_count = urls.len();
-    // Click'n'Load strictly stages candidates into LinkGrabber: never auto-start, never override save_dir.
-    match state
-        .engine
-        .grab_urls_with_full_options(urls, pkg_name, None, false, false, passwords)
-        .await
+    match decrypt_and_grab_cnl(
+        &state.engine,
+        &crypted_val,
+        &jk_val,
+        source.as_deref(),
+        passwords,
+    )
+    .await
     {
         Ok(pkg) => {
             info!(
                 package_id = %pkg.package.id,
-                url_count,
+                url_count = pkg.downloads.len(),
                 "Click'n'Load decrypted and staged URLs into LinkGrabber"
             );
             cors_response(StatusCode::OK, "success\r\n")
+        }
+        Err(winchr_core::CoreError::InvalidInput(msg)) => {
+            warn!("Click'n'Load payload rejected: {msg}");
+            cors_response(StatusCode::BAD_REQUEST, &msg)
         }
         Err(err) => {
             warn!("Click'n'Load failed to probe decrypted URLs: {err}");
             cors_response(StatusCode::INTERNAL_SERVER_ERROR, "failed to grab URLs")
         }
     }
+}
+
+pub async fn decrypt_and_grab_cnl(
+    engine: &winchr_core::CoreEngine,
+    crypted: &str,
+    jk: &str,
+    source_or_package: Option<&str>,
+    passwords: Vec<String>,
+) -> winchr_core::CoreResult<winchr_core::PackageWithDownloads> {
+    let urls = decrypt_cnl_payload(crypted, jk).map_err(winchr_core::CoreError::InvalidInput)?;
+    if urls.is_empty() {
+        return Err(winchr_core::CoreError::InvalidInput(
+            "no valid URLs found".to_string(),
+        ));
+    }
+
+    let pkg_name = source_or_package.and_then(sanitize_cnl_package_name);
+    // Click'n'Load strictly stages candidates into LinkGrabber: never auto-start, never override save_dir.
+    engine
+        .grab_urls_with_full_options(urls, pkg_name, None, false, false, passwords)
+        .await
 }
 
 fn sanitize_cnl_package_name(raw: &str) -> Option<String> {

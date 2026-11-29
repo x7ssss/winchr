@@ -244,6 +244,7 @@ pub fn parse_ytdlp_metadata(json_str: &str, source_url: &str) -> CoreResult<Prob
 
     Ok(ProbedUrl {
         url: source_url.to_string(),
+        source_url: Some(source_url.to_string()),
         filename,
         total_bytes,
         supports_range: false,
@@ -254,6 +255,7 @@ pub fn parse_ytdlp_metadata(json_str: &str, source_url: &str) -> CoreResult<Prob
         is_media: true,
         media_formats: options,
         selected_format,
+        mirrors: Vec::new(),
     })
 }
 
@@ -514,6 +516,7 @@ pub async fn run_ytdlp_download(
                                 eta_secs: prog.eta_secs,
                                 status: DownloadStatus::Downloading,
                                 error: None,
+                                url: None,
                             });
                         }
                     }

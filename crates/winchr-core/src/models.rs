@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::str::FromStr;
 
+use crate::debrid::DEFAULT_DEBRID_PRIORITY;
 use crate::error::CoreError;
 use crate::http::TlsProfile;
 
@@ -117,6 +118,28 @@ impl FromStr for DownloadPriority {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MirrorEntry {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_url: Option<String>,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default)]
+    pub supports_range: bool,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Download {
     pub id: String,
@@ -143,6 +166,8 @@ pub struct Download {
     pub priority: DownloadPriority,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<MirrorEntry>,
 }
 
 fn default_true() -> bool {
@@ -170,6 +195,8 @@ pub struct ChunkRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbedUrl {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
     pub filename: String,
     pub total_bytes: Option<u64>,
     pub supports_range: bool,
@@ -185,6 +212,8 @@ pub struct ProbedUrl {
     pub media_formats: Vec<MediaFormatOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirrors: Vec<MirrorEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +225,39 @@ pub struct ProgressEvent {
     pub eta_secs: Option<u64>,
     pub status: DownloadStatus,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebridAccountRecord {
+    pub id: String,
+    pub provider: String,
+    pub api_key: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DebridAccountView {
+    pub id: String,
+    pub provider: String,
+    pub provider_label: String,
+    pub hint: String,
+    pub enabled: bool,
+    pub priority: i32,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DebridAccountInput {
+    pub provider: String,
+    pub api_key: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub priority: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +280,9 @@ pub struct StoredSettings {
     pub real_debrid_key: Option<String>,
     pub torbox_key: Option<String>,
     pub alldebrid_key: Option<String>,
+    pub premiumize_key: Option<String>,
+    pub offcloud_key: Option<String>,
+    pub debrid_link_key: Option<String>,
     pub debrid_priority: String,
     pub debrid_no_free_fallback: bool,
     pub delete_after_extract: bool,
@@ -226,6 +291,8 @@ pub struct StoredSettings {
     pub clipboard_watch: bool,
     pub enable_cnl: bool,
     pub tls_profile: TlsProfile,
+    pub watch_dir: Option<String>,
+    pub watch_interval_secs: u64,
 }
 
 impl Default for StoredSettings {
@@ -237,7 +304,10 @@ impl Default for StoredSettings {
             real_debrid_key: None,
             torbox_key: None,
             alldebrid_key: None,
-            debrid_priority: "real_debrid,torbox,alldebrid".to_string(),
+            premiumize_key: None,
+            offcloud_key: None,
+            debrid_link_key: None,
+            debrid_priority: DEFAULT_DEBRID_PRIORITY.to_string(),
             debrid_no_free_fallback: false,
             delete_after_extract: false,
             ytdlp_path: None,
@@ -245,6 +315,8 @@ impl Default for StoredSettings {
             clipboard_watch: true,
             enable_cnl: false,
             tls_profile: TlsProfile::default_for_build(),
+            watch_dir: None,
+            watch_interval_secs: 5,
         }
     }
 }
@@ -260,6 +332,13 @@ pub struct SettingsView {
     pub torbox_hint: Option<String>,
     pub alldebrid_configured: bool,
     pub alldebrid_hint: Option<String>,
+    pub premiumize_configured: bool,
+    pub premiumize_hint: Option<String>,
+    pub offcloud_configured: bool,
+    pub offcloud_hint: Option<String>,
+    pub debrid_link_configured: bool,
+    pub debrid_link_hint: Option<String>,
+    pub debrid_accounts: Vec<DebridAccountView>,
     pub debrid_priority: String,
     pub debrid_no_free_fallback: bool,
     pub cookies_count: usize,
@@ -270,6 +349,8 @@ pub struct SettingsView {
     pub enable_cnl: bool,
     pub tls_profile: TlsProfile,
     pub browser_tls_compiled: bool,
+    pub watch_dir: Option<String>,
+    pub watch_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -280,6 +361,9 @@ pub struct SettingsUpdate {
     pub real_debrid_key: Option<String>,
     pub torbox_key: Option<String>,
     pub alldebrid_key: Option<String>,
+    pub premiumize_key: Option<String>,
+    pub offcloud_key: Option<String>,
+    pub debrid_link_key: Option<String>,
     pub debrid_priority: Option<String>,
     pub debrid_no_free_fallback: Option<bool>,
     pub delete_after_extract: Option<bool>,
@@ -288,6 +372,8 @@ pub struct SettingsUpdate {
     pub clipboard_watch: Option<bool>,
     pub enable_cnl: Option<bool>,
     pub tls_profile: Option<TlsProfile>,
+    pub watch_dir: Option<String>,
+    pub watch_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

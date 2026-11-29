@@ -22,9 +22,9 @@ use tracing::{info, warn};
 use url::Url;
 use uuid::Uuid;
 use winchr_core::{
-    CoreEngine, CoreError, HookEntry, HookExecutionResult, HookInput, PackageWithDownloads,
-    PackagizerEvaluation, PackagizerRule, PackagizerRuleInput, PasswordEntry, PluginInfo,
-    SettingsUpdate, SettingsView, ToolsStatus,
+    CoreEngine, CoreError, DebridAccountInput, DebridAccountView, Download, HookEntry,
+    HookExecutionResult, HookInput, PackageWithDownloads, PackagizerEvaluation, PackagizerRule,
+    PackagizerRuleInput, PasswordEntry, PluginInfo, SettingsUpdate, SettingsView, ToolsStatus,
 };
 
 #[derive(RustEmbed)]
@@ -209,6 +209,7 @@ pub async fn bind(engine: Arc<CoreEngine>, config: ServerConfig) -> std::io::Res
     let addr = listener.local_addr()?;
 
     let session_token_file = engine.config_dir().map(|dir| session_token_path(&dir));
+    engine.start_folder_watch();
     let want_cnl = config.enable_cnl || engine.is_cnl_enabled();
     let state = Arc::new(AppState::from_config(engine, &config));
     let api_token = state.api_token.clone();
@@ -249,12 +250,21 @@ pub async fn bind(engine: Arc<CoreEngine>, config: ServerConfig) -> std::io::Res
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/packages", get(get_packages))
+        .route("/api/auth/check", get(get_auth_check))
         .route("/api/grab", post(post_grab))
         .route("/api/grab/container", post(post_grab_container))
+        .route("/api/grab/mirrors/merge", post(post_merge_mirrors))
+        .route("/api/grab/mirrors/split", post(post_split_mirror))
+        .route("/api/cnl/forward", post(post_cnl_forward))
         .route("/api/downloads/{id}/start", post(post_start_download))
         .route("/api/downloads/{id}/pause", post(post_pause_download))
         .route("/api/downloads/{id}/remove", post(post_remove_download))
         .route("/api/settings", get(get_settings).post(post_settings))
+        .route(
+            "/api/debrid/accounts",
+            get(get_debrid_accounts).post(post_debrid_account),
+        )
+        .route("/api/debrid/accounts/{id}", delete(delete_debrid_account))
         .route("/api/cookies/import", post(post_import_cookies))
         .route("/api/cookies", delete(delete_cookies))
         .route("/api/passwords", get(get_passwords).post(post_password))
@@ -350,6 +360,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn is_extension_origin(origin: &str) -> bool {
+    let Ok(parsed) = Url::parse(origin.trim()) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "chrome-extension" | "moz-extension")
+        && parsed.host_str().map(|h| !h.is_empty()).unwrap_or(false)
+}
+
 fn origin_matches_host(origin_or_referer: &str, host_hdr: Option<&str>) -> bool {
     let trimmed = origin_or_referer.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
@@ -376,22 +394,31 @@ fn origin_matches_host(origin_or_referer: &str, host_hdr: Option<&str>) -> bool 
         && parsed_origin.port_or_known_default() == parsed_host.port_or_known_default()
 }
 
-fn extract_request_token(req: &Request) -> Option<String> {
-    let headers = req.headers();
-    if let Some(auth) = headers
+fn extract_bearer_token(req: &Request) -> Option<String> {
+    let auth = req
+        .headers()
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let trimmed = auth.trim();
-        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-            let tok = trimmed[7..].trim();
-            if !tok.is_empty() {
-                return Some(tok.to_string());
-            }
+        .and_then(|v| v.to_str().ok())?;
+    let trimmed = auth.trim();
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = trimmed[7..].trim();
+        if !tok.is_empty() {
+            return Some(tok.to_string());
         }
     }
+    None
+}
 
-    if let Some(custom) = headers.get("x-winchr-token").and_then(|v| v.to_str().ok()) {
+fn extract_request_token(req: &Request) -> Option<String> {
+    if let Some(bearer) = extract_bearer_token(req) {
+        return Some(bearer);
+    }
+
+    if let Some(custom) = req
+        .headers()
+        .get("x-winchr-token")
+        .and_then(|v| v.to_str().ok())
+    {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
@@ -411,6 +438,13 @@ fn extract_request_token(req: &Request) -> Option<String> {
     None
 }
 
+fn attach_extension_cors(headers: &mut HeaderMap, origin: &str) {
+    if let Ok(origin_val) = HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+        headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+}
+
 async fn api_security_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -426,13 +460,40 @@ async fn api_security_middleware(
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok());
+    let origin_hdr = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(str::to_string);
+    let is_ext_origin = origin_hdr
+        .as_deref()
+        .map(is_extension_origin)
+        .unwrap_or(false);
+
+    if req.method() == Method::OPTIONS && is_ext_origin {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        let headers = resp.headers_mut();
+        if let Some(ref origin) = origin_hdr {
+            attach_extension_cors(headers, origin);
+        }
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Authorization, Content-Type, X-Winchr-Token"),
+        );
+        return resp;
+    }
 
     if let Some(sec_fetch) = req
         .headers()
         .get("sec-fetch-site")
         .and_then(|v| v.to_str().ok())
     {
-        if sec_fetch.trim().eq_ignore_ascii_case("cross-site") {
+        if sec_fetch.trim().eq_ignore_ascii_case("cross-site") && !is_ext_origin {
             return (
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse {
@@ -443,12 +504,22 @@ async fn api_security_middleware(
         }
     }
 
-    if let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !origin_matches_host(origin, host_hdr) {
+    if let Some(ref origin) = origin_hdr {
+        if is_ext_origin {
+            let valid_bearer = extract_bearer_token(&req)
+                .map(|tok| constant_time_eq(tok.as_bytes(), state.api_token.as_bytes()))
+                .unwrap_or(false);
+            if !valid_bearer {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(ErrorResponse {
+                        error: "unauthorized: valid Bearer token required for extension origin"
+                            .to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        } else if !origin_matches_host(origin, host_hdr) {
             return (
                 StatusCode::FORBIDDEN,
                 Json(ErrorResponse {
@@ -482,8 +553,9 @@ async fn api_security_middleware(
         && req.method() != Method::HEAD
         && req.method() != Method::OPTIONS;
     let is_ws = path == "/api/ws";
+    let is_auth_check = path == "/api/auth/check";
 
-    if is_mutating || is_ws {
+    if is_mutating || is_ws || is_auth_check {
         let valid = extract_request_token(&req)
             .map(|tok| constant_time_eq(tok.as_bytes(), state.api_token.as_bytes()))
             .unwrap_or(false);
@@ -498,7 +570,13 @@ async fn api_security_middleware(
         }
     }
 
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    if is_ext_origin {
+        if let Some(ref origin) = origin_hdr {
+            attach_extension_cors(resp.headers_mut(), origin);
+        }
+    }
+    resp
 }
 
 #[derive(Debug, Deserialize)]
@@ -553,6 +631,10 @@ impl IntoResponse for ApiError {
         });
         (status, body).into_response()
     }
+}
+
+async fn get_auth_check() -> Json<OkResponse> {
+    Json(OkResponse { ok: true })
 }
 
 async fn get_packages(
@@ -644,6 +726,61 @@ async fn post_settings(
     }
     let view = state.engine.update_settings(payload).await?;
     Ok(Json(view))
+}
+
+async fn get_debrid_accounts(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<DebridAccountView>>, ApiError> {
+    let accounts = state.engine.list_debrid_accounts().await?;
+    Ok(Json(accounts))
+}
+
+async fn post_debrid_account(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DebridAccountInput>,
+) -> Result<(StatusCode, Json<DebridAccountView>), ApiError> {
+    let account = state.engine.upsert_debrid_account(payload).await?;
+    Ok((StatusCode::CREATED, Json(account)))
+}
+
+async fn delete_debrid_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<OkResponse>, ApiError> {
+    let removed = state.engine.delete_debrid_account(&id).await?;
+    if !removed {
+        return Err(CoreError::NotFound(format!("debrid account {id} not found")).into());
+    }
+    Ok(Json(OkResponse { ok: true }))
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeMirrorsRequest {
+    download_ids: Vec<String>,
+}
+
+async fn post_merge_mirrors(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MergeMirrorsRequest>,
+) -> Result<Json<Download>, ApiError> {
+    let merged = state
+        .engine
+        .merge_grab_mirrors(payload.download_ids)
+        .await?;
+    Ok(Json(merged))
+}
+
+#[derive(Debug, Deserialize)]
+struct SplitMirrorRequest {
+    download_id: String,
+}
+
+async fn post_split_mirror(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<SplitMirrorRequest>,
+) -> Result<Json<PackageWithDownloads>, ApiError> {
+    let pkg = state.engine.split_grab_mirror(&payload.download_id).await?;
+    Ok(Json(pkg))
 }
 
 #[derive(Debug, Deserialize)]
@@ -809,6 +946,77 @@ async fn post_grab_container(
         .engine
         .grab_container(&raw_bytes, filename_hint.as_deref(), false)
         .await?;
+    Ok((StatusCode::CREATED, Json(package)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CnlPasswordsInput {
+    List(Vec<String>),
+    Text(String),
+}
+
+impl CnlPasswordsInput {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::List(items) => items
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Self::Text(text) => text
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CnlForwardRequest {
+    crypted: String,
+    jk: String,
+    #[serde(default)]
+    passwords: Option<CnlPasswordsInput>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    package: Option<String>,
+}
+
+async fn post_cnl_forward(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CnlForwardRequest>,
+) -> Result<(StatusCode, Json<PackageWithDownloads>), ApiError> {
+    if payload.crypted.len() > 1024 * 1024 || payload.jk.len() > 256 * 1024 {
+        return Err(CoreError::InvalidInput("CNL payload exceeded size limit".to_string()).into());
+    }
+    let passwords = payload
+        .passwords
+        .map(CnlPasswordsInput::into_vec)
+        .unwrap_or_default();
+    let source_or_pkg = payload
+        .package
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            payload
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let package = cnl::decrypt_and_grab_cnl(
+        &state.engine,
+        &payload.crypted,
+        &payload.jk,
+        source_or_pkg,
+        passwords,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(package)))
 }
 
