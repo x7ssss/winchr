@@ -1936,7 +1936,8 @@ async fn execute_download(
         if tools::is_mega_url(&parsed_dl_url) {
             let looker_bin = tools::detect_looker_tool(None).ok_or_else(|| {
                 CoreError::Protocol(
-                    "looker CLI executable not found on PATH for MEGA.nz download".to_string(),
+                    "looker CLI executable not found on PATH or default install paths for MEGA.nz download"
+                        .to_string(),
                 )
             })?;
 

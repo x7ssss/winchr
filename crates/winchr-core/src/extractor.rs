@@ -196,95 +196,38 @@ pub(crate) enum ExtractorTool {
 }
 
 struct ToolCandidate {
-    bin: &'static str,
+    bin: String,
     tool: ExtractorTool,
 }
 
 fn candidate_tools(kind: ArchiveKind) -> Vec<ToolCandidate> {
-    let mut out = vec![
-        ToolCandidate {
-            bin: "7z",
+    let mut out: Vec<ToolCandidate> = crate::tools::resolve_seven_zip_candidates()
+        .into_iter()
+        .map(|bin| ToolCandidate {
+            bin,
             tool: ExtractorTool::SevenZip,
-        },
-        ToolCandidate {
-            bin: "7zz",
-            tool: ExtractorTool::SevenZip,
-        },
-    ];
-
-    #[cfg(windows)]
-    {
-        out.push(ToolCandidate {
-            bin: r"C:\Program Files\7-Zip\7z.exe",
-            tool: ExtractorTool::SevenZip,
-        });
-        out.push(ToolCandidate {
-            bin: r"C:\Program Files (x86)\7-Zip\7z.exe",
-            tool: ExtractorTool::SevenZip,
-        });
-    }
+        })
+        .collect();
 
     if kind == ArchiveKind::Rar {
-        out.push(ToolCandidate {
-            bin: "unrar",
-            tool: ExtractorTool::Unrar,
-        });
-        #[cfg(windows)]
-        out.push(ToolCandidate {
-            bin: r"C:\Program Files\WinRAR\UnRAR.exe",
-            tool: ExtractorTool::Unrar,
-        });
+        out.extend(
+            crate::tools::resolve_unrar_candidates()
+                .into_iter()
+                .map(|bin| ToolCandidate {
+                    bin,
+                    tool: ExtractorTool::Unrar,
+                }),
+        );
     }
 
     out
 }
 
 pub fn detect_archive_tools() -> (Option<String>, Option<String>) {
-    let seven_zip = find_command_path(&[
-        "7z",
-        "7zz",
-        #[cfg(windows)]
-        r"C:\Program Files\7-Zip\7z.exe",
-        #[cfg(windows)]
-        r"C:\Program Files (x86)\7-Zip\7z.exe",
-    ]);
-    let unrar = find_command_path(&[
-        "unrar",
-        #[cfg(windows)]
-        r"C:\Program Files\WinRAR\UnRAR.exe",
-    ]);
-    (seven_zip, unrar)
-}
-
-pub(crate) fn find_command_path(candidates: &[&str]) -> Option<String> {
-    let path_var = std::env::var_os("PATH");
-    for candidate in candidates {
-        let p = Path::new(candidate);
-        if p.components().count() > 1 || p.is_absolute() {
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
-            }
-            continue;
-        }
-        if let Some(ref paths) = path_var {
-            for dir in std::env::split_paths(paths) {
-                let full = dir.join(candidate);
-                if full.is_file() {
-                    return Some(full.to_string_lossy().into_owned());
-                }
-                #[cfg(windows)]
-                {
-                    if !candidate.to_ascii_lowercase().ends_with(".exe") {
-                        let exe = dir.join(format!("{candidate}.exe"));
-                        if exe.is_file() {
-                            return Some(exe.to_string_lossy().into_owned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    (
+        crate::tools::detect_seven_zip_tool(),
+        crate::tools::detect_unrar_tool(),
+    )
 }
 
 struct StagingGuard {
@@ -397,7 +340,7 @@ async fn run_archive_extract_loop(
 
     for candidate in tools {
         let first_attempt = run_extractor(
-            candidate.bin,
+            &candidate.bin,
             candidate.tool,
             archive_path,
             staging_dir,
@@ -423,7 +366,7 @@ async fn run_archive_extract_loop(
                     for pw in passwords {
                         reset_staging_dir(staging_dir).await?;
                         match run_extractor(
-                            candidate.bin,
+                            &candidate.bin,
                             candidate.tool,
                             archive_path,
                             staging_dir,

@@ -3530,6 +3530,51 @@
         }
       });
 
+      function invokeTauriOpenExternal(url) {
+        if (
+          window.__TAURI__ &&
+          window.__TAURI__.core &&
+          typeof window.__TAURI__.core.invoke === "function"
+        ) {
+          return window.__TAURI__.core.invoke("open_external_url", { url });
+        }
+        if (
+          window.__TAURI_INTERNALS__ &&
+          typeof window.__TAURI_INTERNALS__.invoke === "function"
+        ) {
+          return window.__TAURI_INTERNALS__.invoke("open_external_url", { url });
+        }
+        return null;
+      }
+
+      document.addEventListener("click", (e) => {
+        const target = e.target;
+        const link =
+          target && typeof target.closest === "function"
+            ? target.closest('a[target="_blank"]')
+            : null;
+        if (!link) {
+          return;
+        }
+        const href = link.getAttribute("href");
+        if (!href) {
+          return;
+        }
+        const pending = invokeTauriOpenExternal(link.href || href);
+        if (!pending) {
+          return;
+        }
+        e.preventDefault();
+        Promise.resolve(pending).catch((err) => {
+          const msg = err && err.message ? err.message : String(err || "unknown error");
+          if (!el.settingsModal.classList.contains("hidden")) {
+            setModalStatus("Failed to open link: " + msg, "err");
+          } else {
+            showError("Failed to open link: " + msg);
+          }
+        });
+      });
+
       if (window.location.protocol === "http:" || window.location.protocol === "https:") {
         fetchPackages();
         connectWebSocket();

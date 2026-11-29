@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -11,10 +12,72 @@ use url::Url;
 
 use crate::debrid::host_matches;
 use crate::error::{CoreError, CoreResult};
-use crate::extractor::find_command_path;
 use crate::models::{Download, DownloadStatus, ProgressEvent};
 
 const MEGA_HOSTS: [&str; 3] = ["mega.nz", "mega.co.nz", "mega.io"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalToolKind {
+    Looker,
+    SevenZip,
+    Unrar,
+    YtDlp,
+    Ffmpeg,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ToolSearchEnv {
+    pub path_var: Option<OsString>,
+    pub winchr_looker_path: Option<String>,
+    pub local_app_data: Option<String>,
+    pub user_profile: Option<String>,
+    pub include_windows_fallbacks: bool,
+}
+
+impl ToolSearchEnv {
+    pub(crate) fn from_process() -> Self {
+        let local_app_data = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                #[cfg(windows)]
+                {
+                    dirs_next::data_local_dir().map(|p| p.to_string_lossy().into_owned())
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            });
+        let user_profile = std::env::var("USERPROFILE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                #[cfg(windows)]
+                {
+                    dirs_next::home_dir().map(|p| p.to_string_lossy().into_owned())
+                }
+                #[cfg(not(windows))]
+                {
+                    None
+                }
+            });
+        let winchr_looker_path = std::env::var("WINCHR_LOOKER_PATH")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        Self {
+            path_var: std::env::var_os("PATH"),
+            winchr_looker_path,
+            local_app_data,
+            user_profile,
+            include_windows_fallbacks: cfg!(windows),
+        }
+    }
+}
 
 pub fn is_mega_url(url: &Url) -> bool {
     if url.scheme() != "http" && url.scheme() != "https" {
@@ -27,23 +90,246 @@ pub fn is_mega_url(url: &Url) -> bool {
     host_matches(host, &set)
 }
 
-pub fn detect_looker_tool(override_path: Option<&str>) -> Option<String> {
-    let mut candidates: Vec<String> = Vec::new();
-    if let Some(custom) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
-        candidates.push(custom.to_string());
-    }
-    if let Ok(env_path) = std::env::var("WINCHR_LOOKER_PATH") {
-        let trimmed = env_path.trim();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed.to_string());
+#[cfg(any(windows, test))]
+pub(crate) fn windows_fallback_paths(
+    kind: ExternalToolKind,
+    local_app_data: Option<&str>,
+    user_profile: Option<&str>,
+) -> Vec<PathBuf> {
+    let local_app_dir = local_app_data
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let user_home_dir = user_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let mut out = Vec::new();
+    match kind {
+        ExternalToolKind::Looker => {
+            if let Some(ref base) = local_app_dir {
+                out.push(base.join("Looker").join("looker.exe"));
+                out.push(base.join("Programs").join("Looker").join("looker.exe"));
+            }
+            out.push(PathBuf::from(r"C:\Program Files\Looker\looker.exe"));
+            if let Some(ref home) = user_home_dir {
+                out.push(home.join(".local").join("bin").join("looker.exe"));
+            }
+        }
+        ExternalToolKind::SevenZip => {
+            out.push(PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"));
+            out.push(PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"));
+        }
+        ExternalToolKind::Unrar => {
+            out.push(PathBuf::from(r"C:\Program Files\WinRAR\UnRAR.exe"));
+            out.push(PathBuf::from(r"C:\Program Files (x86)\WinRAR\UnRAR.exe"));
+        }
+        ExternalToolKind::YtDlp => {
+            if let Some(ref base) = local_app_dir {
+                out.push(
+                    base.join("Microsoft")
+                        .join("WinGet")
+                        .join("Links")
+                        .join("yt-dlp.exe"),
+                );
+            }
+            if let Some(ref home) = user_home_dir {
+                out.push(home.join("scoop").join("shims").join("yt-dlp.exe"));
+            }
+        }
+        ExternalToolKind::Ffmpeg => {
+            if let Some(ref base) = local_app_dir {
+                out.push(
+                    base.join("Microsoft")
+                        .join("WinGet")
+                        .join("Links")
+                        .join("ffmpeg.exe"),
+                );
+            }
+            if let Some(ref home) = user_home_dir {
+                out.push(home.join("scoop").join("shims").join("ffmpeg.exe"));
+            }
         }
     }
-    candidates.push("looker".to_string());
-    #[cfg(windows)]
-    candidates.push("looker.exe".to_string());
+    out
+}
 
-    let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-    find_command_path(&refs)
+pub(crate) fn find_command_in_path(
+    candidate: &str,
+    path_var: Option<&OsStr>,
+    windows_style: bool,
+) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    if p.components().count() > 1 || p.is_absolute() {
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+        return None;
+    }
+
+    let paths = path_var?;
+    for dir in std::env::split_paths(paths) {
+        if windows_style && !trimmed.to_ascii_lowercase().ends_with(".exe") {
+            let exe = dir.join(format!("{trimmed}.exe"));
+            if exe.is_file() {
+                return Some(exe.to_string_lossy().into_owned());
+            }
+        }
+        let full = dir.join(trimmed);
+        if full.is_file() {
+            return Some(full.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_tool_candidates_with_env(
+    kind: ExternalToolKind,
+    override_path: Option<&str>,
+    env: &ToolSearchEnv,
+) -> Vec<String> {
+    let custom = override_path.map(str::trim).filter(|s| !s.is_empty());
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut push_if_found = |candidate: &str| {
+        if let Some(path) = find_command_in_path(
+            candidate,
+            env.path_var.as_deref(),
+            env.include_windows_fallbacks,
+        ) {
+            if seen.insert(path.to_ascii_lowercase()) {
+                resolved.push(path);
+            }
+        }
+    };
+
+    // Respect explicit custom path settings cleanly for yt-dlp / ffmpeg instead of falling
+    // back to global installs when the user configured a specific executable path.
+    if let Some(explicit) = custom {
+        push_if_found(explicit);
+        if matches!(kind, ExternalToolKind::YtDlp | ExternalToolKind::Ffmpeg) {
+            return resolved;
+        }
+    }
+
+    if kind == ExternalToolKind::Looker {
+        if let Some(ref env_path) = env.winchr_looker_path {
+            push_if_found(env_path);
+        }
+    }
+
+    // 1. Check PATH first for every tool.
+    match kind {
+        ExternalToolKind::Looker => {
+            push_if_found("looker");
+        }
+        ExternalToolKind::SevenZip => {
+            push_if_found("7z");
+            push_if_found("7zz");
+        }
+        ExternalToolKind::Unrar => {
+            push_if_found("unrar");
+        }
+        ExternalToolKind::YtDlp => {
+            push_if_found("yt-dlp");
+        }
+        ExternalToolKind::Ffmpeg => {
+            push_if_found("ffmpeg");
+        }
+    }
+
+    // 2. Windows default install fallbacks when not found (or for additional candidates).
+    if env.include_windows_fallbacks {
+        #[cfg(any(windows, test))]
+        {
+            for path in windows_fallback_paths(
+                kind,
+                env.local_app_data.as_deref(),
+                env.user_profile.as_deref(),
+            ) {
+                if path.is_file() {
+                    let s = path.to_string_lossy().into_owned();
+                    if seen.insert(s.to_ascii_lowercase()) {
+                        resolved.push(s);
+                    }
+                }
+            }
+        }
+    }
+
+    resolved
+}
+
+pub(crate) fn detect_tool_with_env(
+    kind: ExternalToolKind,
+    override_path: Option<&str>,
+    env: &ToolSearchEnv,
+) -> Option<String> {
+    resolve_tool_candidates_with_env(kind, override_path, env)
+        .into_iter()
+        .next()
+}
+
+pub fn detect_looker_tool(override_path: Option<&str>) -> Option<String> {
+    detect_tool_with_env(
+        ExternalToolKind::Looker,
+        override_path,
+        &ToolSearchEnv::from_process(),
+    )
+}
+
+pub(crate) fn detect_seven_zip_tool() -> Option<String> {
+    detect_tool_with_env(
+        ExternalToolKind::SevenZip,
+        None,
+        &ToolSearchEnv::from_process(),
+    )
+}
+
+pub(crate) fn detect_unrar_tool() -> Option<String> {
+    detect_tool_with_env(
+        ExternalToolKind::Unrar,
+        None,
+        &ToolSearchEnv::from_process(),
+    )
+}
+
+pub(crate) fn resolve_seven_zip_candidates() -> Vec<String> {
+    resolve_tool_candidates_with_env(
+        ExternalToolKind::SevenZip,
+        None,
+        &ToolSearchEnv::from_process(),
+    )
+}
+
+pub(crate) fn resolve_unrar_candidates() -> Vec<String> {
+    resolve_tool_candidates_with_env(
+        ExternalToolKind::Unrar,
+        None,
+        &ToolSearchEnv::from_process(),
+    )
+}
+
+pub(crate) fn detect_ytdlp_tool(override_path: Option<&str>) -> Option<String> {
+    detect_tool_with_env(
+        ExternalToolKind::YtDlp,
+        override_path,
+        &ToolSearchEnv::from_process(),
+    )
+}
+
+pub(crate) fn detect_ffmpeg_tool(override_path: Option<&str>) -> Option<String> {
+    detect_tool_with_env(
+        ExternalToolKind::Ffmpeg,
+        override_path,
+        &ToolSearchEnv::from_process(),
+    )
 }
 
 pub fn mega_placeholder_filename(url: &Url) -> String {
@@ -419,5 +705,173 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("looker"));
+    }
+
+    #[test]
+    fn windows_fallbacks_resolve_after_path_for_all_tools() {
+        let root = std::env::temp_dir().join(format!("winchr_tools_test_{}", uuid::Uuid::new_v4()));
+        let path_dir = root.join("path_bin");
+        let local_app = root.join("LocalAppData");
+        let user_prof = root.join("UserProfile");
+
+        let looker_local = local_app.join("Looker").join("looker.exe");
+        let looker_programs = local_app.join("Programs").join("Looker").join("looker.exe");
+        let looker_user = user_prof.join(".local").join("bin").join("looker.exe");
+        let ytdlp_winget = local_app
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links")
+            .join("yt-dlp.exe");
+        let ytdlp_scoop = user_prof.join("scoop").join("shims").join("yt-dlp.exe");
+        let ffmpeg_winget = local_app
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Links")
+            .join("ffmpeg.exe");
+        let ffmpeg_scoop = user_prof.join("scoop").join("shims").join("ffmpeg.exe");
+
+        for p in [
+            &looker_local,
+            &looker_programs,
+            &looker_user,
+            &ytdlp_winget,
+            &ytdlp_scoop,
+            &ffmpeg_winget,
+            &ffmpeg_scoop,
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"exe").unwrap();
+        }
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        let local_str = local_app.to_string_lossy().into_owned();
+        let user_str = user_prof.to_string_lossy().into_owned();
+
+        // 1. Verify exact fallback path tables for all 5 tools
+        assert_eq!(
+            windows_fallback_paths(ExternalToolKind::Looker, Some(&local_str), Some(&user_str)),
+            vec![
+                looker_local.clone(),
+                looker_programs.clone(),
+                PathBuf::from(r"C:\Program Files\Looker\looker.exe"),
+                looker_user.clone(),
+            ]
+        );
+        assert_eq!(
+            windows_fallback_paths(ExternalToolKind::SevenZip, None, None),
+            vec![
+                PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+                PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+            ]
+        );
+        assert_eq!(
+            windows_fallback_paths(ExternalToolKind::Unrar, None, None),
+            vec![
+                PathBuf::from(r"C:\Program Files\WinRAR\UnRAR.exe"),
+                PathBuf::from(r"C:\Program Files (x86)\WinRAR\UnRAR.exe"),
+            ]
+        );
+        assert_eq!(
+            windows_fallback_paths(ExternalToolKind::YtDlp, Some(&local_str), Some(&user_str)),
+            vec![ytdlp_winget.clone(), ytdlp_scoop.clone()]
+        );
+        assert_eq!(
+            windows_fallback_paths(ExternalToolKind::Ffmpeg, Some(&local_str), Some(&user_str)),
+            vec![ffmpeg_winget.clone(), ffmpeg_scoop.clone()]
+        );
+        // Empty env vars must never synthesize relative fallback paths
+        assert!(windows_fallback_paths(ExternalToolKind::YtDlp, Some(""), Some("  ")).is_empty());
+
+        // 2. Empty PATH falls back through Windows default locations in order
+        let env_no_path = ToolSearchEnv {
+            path_var: None,
+            winchr_looker_path: None,
+            local_app_data: Some(local_str.clone()),
+            user_profile: Some(user_str.clone()),
+            include_windows_fallbacks: true,
+        };
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::Looker, None, &env_no_path).as_deref(),
+            Some(looker_local.to_string_lossy().as_ref())
+        );
+        std::fs::remove_file(&looker_local).unwrap();
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::Looker, None, &env_no_path).as_deref(),
+            Some(looker_programs.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::YtDlp, None, &env_no_path).as_deref(),
+            Some(ytdlp_winget.to_string_lossy().as_ref())
+        );
+        std::fs::remove_file(&ytdlp_winget).unwrap();
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::YtDlp, None, &env_no_path).as_deref(),
+            Some(ytdlp_scoop.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::Ffmpeg, None, &env_no_path).as_deref(),
+            Some(ffmpeg_winget.to_string_lossy().as_ref())
+        );
+        std::fs::remove_file(&ffmpeg_winget).unwrap();
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::Ffmpeg, None, &env_no_path).as_deref(),
+            Some(ffmpeg_scoop.to_string_lossy().as_ref())
+        );
+
+        // Explicit custom yt-dlp override must not fall back to WinGet/Scoop when nonexistent
+        assert_eq!(
+            detect_tool_with_env(
+                ExternalToolKind::YtDlp,
+                Some("nonexistent-custom-ytdlp"),
+                &env_no_path
+            ),
+            None
+        );
+
+        // 3. PATH entries always take precedence over Windows fallback paths
+        let path_looker = path_dir.join("looker.exe");
+        let path_7z = path_dir.join("7z.exe");
+        let path_unrar = path_dir.join("unrar.exe");
+        let path_ytdlp = path_dir.join("yt-dlp.exe");
+        let path_ffmpeg = path_dir.join("ffmpeg.exe");
+        for p in [
+            &path_looker,
+            &path_7z,
+            &path_unrar,
+            &path_ytdlp,
+            &path_ffmpeg,
+        ] {
+            std::fs::write(p, b"path-exe").unwrap();
+        }
+        let joined_path = std::env::join_paths([&path_dir]).unwrap();
+        let env_with_path = ToolSearchEnv {
+            path_var: Some(joined_path),
+            winchr_looker_path: None,
+            local_app_data: Some(local_str),
+            user_profile: Some(user_str),
+            include_windows_fallbacks: true,
+        };
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::Looker, None, &env_with_path).as_deref(),
+            Some(path_looker.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::SevenZip, None, &env_with_path).as_deref(),
+            Some(path_7z.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::Unrar, None, &env_with_path).as_deref(),
+            Some(path_unrar.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::YtDlp, None, &env_with_path).as_deref(),
+            Some(path_ytdlp.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            detect_tool_with_env(ExternalToolKind::Ffmpeg, None, &env_with_path).as_deref(),
+            Some(path_ffmpeg.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

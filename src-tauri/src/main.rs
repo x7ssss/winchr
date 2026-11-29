@@ -14,6 +14,18 @@ use url::Url;
 use winchr_core::{CoreConfig, CoreEngine};
 use winchr_server::ServerConfig;
 
+const MAIN_TRAY_ID: &str = "main-tray";
+
+struct DesktopAppState {
+    runtime: Arc<tokio::runtime::Runtime>,
+    engine: Arc<CoreEngine>,
+    server_url: Url,
+    tray_show_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>>,
+    stop_watcher: Arc<AtomicBool>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    server_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn should_disable_dmabuf_renderer(
     wayland_display: Option<&str>,
@@ -82,6 +94,65 @@ fn update_tray_window_label(slot: &Arc<Mutex<Option<MenuItem<tauri::Wry>>>>, lab
     }
 }
 
+fn remove_main_tray(app_handle: &tauri::AppHandle) {
+    if let Some(tray) = app_handle.tray_by_id(MAIN_TRAY_ID) {
+        let _ = tray.set_visible(false);
+    }
+    if let Some(tray) = app_handle.remove_tray_by_id(MAIN_TRAY_ID) {
+        drop(tray);
+    }
+}
+
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("only http:// and https:// URLs are allowed".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err("only http:// and https:// URLs with a valid host are allowed".to_string());
+    }
+    Ok(parsed.into())
+}
+
+#[cfg(target_os = "windows")]
+fn launch_system_browser(url: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let safe = url.replace('"', "%22");
+    std::process::Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
+        .raw_arg(format!("/C start \"\" \"{safe}\""))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch system browser: {e}"))
+}
+
+#[cfg(target_os = "macos")]
+fn launch_system_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch system browser: {e}"))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn launch_system_browser(url: &str) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("failed to launch system browser: {e}"))
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_url(&url)?;
+    launch_system_browser(&validated)
+}
+
 fn main() {
     #[cfg(target_os = "linux")]
     apply_wayland_nvidia_guard();
@@ -93,70 +164,82 @@ fn main() {
         )
         .init();
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to create tokio runtime");
-
-    let engine =
-        Arc::new(CoreEngine::new(CoreConfig::default()).expect("failed to initialize winchr-core"));
-    if let Err(err) = engine.install_starter_plugins() {
-        warn!("failed installing starter plugins: {err}");
-    }
-
-    let bound = runtime
-        .block_on(winchr_server::bind(
-            Arc::clone(&engine),
-            ServerConfig {
-                host: "127.0.0.1".to_string(),
-                port: 0,
-                enable_cnl: false,
-                ..ServerConfig::default()
-            },
-        ))
-        .expect("failed to bind local winchr-server");
-
-    let bound_addr = bound.addr;
-    let api_token = bound.api_token().to_string();
-    let server_url =
-        Url::parse(&format!("http://{bound_addr}")).expect("invalid bound localhost server URL");
-    info!("winchr desktop backend listening on {server_url}");
-
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let server_handle = runtime.spawn(async move {
-        let _ = bound
-            .serve(async move {
-                let _ = shutdown_rx.await;
-            })
-            .await;
-    });
-
-    let shutdown_tx = Arc::new(Mutex::new(Some(shutdown_tx)));
-    let server_handle = Arc::new(Mutex::new(Some(server_handle)));
-    let stop_watcher = Arc::new(AtomicBool::new(false));
     let allow_exit = Arc::new(AtomicBool::new(false));
     let tray_show_item: Arc<Mutex<Option<MenuItem<tauri::Wry>>>> = Arc::new(Mutex::new(None));
 
-    let engine_for_setup = Arc::clone(&engine);
-    let engine_for_tray = Arc::clone(&engine);
-    let engine_for_exit = Arc::clone(&engine);
-    let url_for_setup = server_url.clone();
-    let url_for_tray_click = server_url.clone();
-    let rt_handle = runtime.handle().clone();
-    let stop_watcher_for_setup = Arc::clone(&stop_watcher);
-    let stop_watcher_for_exit = Arc::clone(&stop_watcher);
     let allow_exit_for_quit = Arc::clone(&allow_exit);
     let show_item_slot_setup = Arc::clone(&tray_show_item);
     let show_item_slot_win = Arc::clone(&tray_show_item);
     let show_item_slot_click = Arc::clone(&tray_show_item);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(state) = app.try_state::<DesktopAppState>() {
+                let item_guard = state.tray_show_item.lock().ok();
+                let item_ref = item_guard.as_ref().and_then(|g| g.as_ref());
+                ensure_main_window(app, &state.server_url, item_ref);
+            } else if let Some(win) = app.get_webview_window("main") {
+                if win.is_minimized().unwrap_or(false) {
+                    let _ = win.unminimize();
+                }
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                window.navigate(url_for_setup.clone())?;
+            let runtime = Arc::new(
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()?,
+            );
+
+            let engine = Arc::new(CoreEngine::new(CoreConfig::default())?);
+            if let Err(err) = engine.install_starter_plugins() {
+                warn!("failed installing starter plugins: {err}");
             }
 
-            let initial_watch = engine_for_setup.is_clipboard_watch_enabled();
+            let bound = runtime.block_on(winchr_server::bind(
+                Arc::clone(&engine),
+                ServerConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    enable_cnl: false,
+                    ..ServerConfig::default()
+                },
+            ))?;
+
+            let bound_addr = bound.addr;
+            let api_token = bound.api_token().to_string();
+            let server_url = Url::parse(&format!("http://{bound_addr}"))?;
+            info!("winchr desktop backend listening on {server_url}");
+
+            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+            let server_handle = runtime.spawn(async move {
+                let _ = bound
+                    .serve(async move {
+                        let _ = shutdown_rx.await;
+                    })
+                    .await;
+            });
+
+            let stop_watcher = Arc::new(AtomicBool::new(false));
+            let rt_handle = runtime.handle().clone();
+
+            app.manage(DesktopAppState {
+                runtime,
+                engine: Arc::clone(&engine),
+                server_url: server_url.clone(),
+                tray_show_item: Arc::clone(&show_item_slot_setup),
+                stop_watcher: Arc::clone(&stop_watcher),
+                shutdown_tx: Mutex::new(Some(shutdown_tx)),
+                server_handle: Mutex::new(Some(server_handle)),
+            });
+
+            if let Some(window) = app.get_webview_window("main") {
+                window.navigate(server_url.clone())?;
+            }
+
+            let initial_watch = engine.is_clipboard_watch_enabled();
             let show_hide_item =
                 MenuItemBuilder::with_id("show_hide", "Hide to Tray").build(app)?;
             if let Ok(mut guard) = show_item_slot_setup.lock() {
@@ -183,10 +266,11 @@ fn main() {
             let show_hide_for_menu = show_hide_item.clone();
             let clip_item_for_menu = clip_item.clone();
             let rt_for_menu = rt_handle.clone();
-            let engine_for_menu = Arc::clone(&engine_for_tray);
-            let url_for_menu = url_for_setup.clone();
+            let engine_for_menu = Arc::clone(&engine);
+            let url_for_menu = server_url.clone();
+            let url_for_tray_click = server_url;
 
-            TrayIconBuilder::new()
+            TrayIconBuilder::with_id(MAIN_TRAY_ID)
                 .icon(tray_icon_img)
                 .tooltip("winchr")
                 .menu(&tray_menu)
@@ -215,6 +299,7 @@ fn main() {
                     }
                     "quit" => {
                         allow_exit_for_quit.store(true, Ordering::Release);
+                        remove_main_tray(app_handle);
                         app_handle.exit(0);
                     }
                     _ => {}
@@ -235,12 +320,12 @@ fn main() {
                 .build(app)?;
 
             spawn_clipboard_watcher(
-                Arc::clone(&engine_for_setup),
+                engine,
                 bound_addr,
-                api_token.clone(),
+                api_token,
                 rt_handle,
                 clip_item,
-                stop_watcher_for_setup,
+                stop_watcher,
             );
 
             Ok(())
@@ -265,28 +350,32 @@ fn main() {
                 _ => {}
             }
         })
+        .invoke_handler(tauri::generate_handler![open_external_url])
         .build(tauri::generate_context!())
         .expect("failed to build tauri application");
 
-    app.run(move |_app_handle, event| match event {
+    app.run(move |app_handle, event| match event {
         tauri::RunEvent::ExitRequested { api, .. } => {
             if !allow_exit.load(Ordering::Acquire) {
                 api.prevent_exit();
             }
         }
         tauri::RunEvent::Exit => {
-            stop_watcher_for_exit.store(true, Ordering::Release);
-            runtime.block_on(engine_for_exit.shutdown());
-            if let Ok(mut guard) = shutdown_tx.lock() {
-                if let Some(tx) = guard.take() {
-                    let _ = tx.send(());
+            remove_main_tray(app_handle);
+            if let Some(state) = app_handle.try_state::<DesktopAppState>() {
+                state.stop_watcher.store(true, Ordering::Release);
+                state.runtime.block_on(state.engine.shutdown());
+                if let Ok(mut guard) = state.shutdown_tx.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
                 }
-            }
-            if let Ok(mut guard) = server_handle.lock() {
-                if let Some(handle) = guard.take() {
-                    runtime.block_on(async {
-                        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-                    });
+                if let Ok(mut guard) = state.server_handle.lock() {
+                    if let Some(handle) = guard.take() {
+                        state.runtime.block_on(async {
+                            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+                        });
+                    }
                 }
             }
         }
@@ -505,5 +594,22 @@ mod tests {
         assert_eq!(pending, vec![fresh_url]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_external_urls_strictly() {
+        assert_eq!(
+            validate_external_url(" https://github.com/yt-dlp/yt-dlp/releases/latest?a=1&b=2 ")
+                .unwrap(),
+            "https://github.com/yt-dlp/yt-dlp/releases/latest?a=1&b=2"
+        );
+        assert_eq!(
+            validate_external_url("http://ffmpeg.org/download.html").unwrap(),
+            "http://ffmpeg.org/download.html"
+        );
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("").is_err());
     }
 }

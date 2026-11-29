@@ -15,7 +15,6 @@ use uuid::Uuid;
 use crate::cookies::CookieJar;
 use crate::debrid::host_matches;
 use crate::error::{CoreError, CoreResult};
-use crate::extractor::find_command_path;
 use crate::grabber::sanitize_filename;
 use crate::models::{Download, DownloadStatus, MediaFormatOption, ProbedUrl, ProgressEvent};
 
@@ -46,29 +45,9 @@ pub fn detect_media_tools(
     ytdlp_override: Option<&str>,
     ffmpeg_override: Option<&str>,
 ) -> MediaToolsStatus {
-    let mut ytdlp_candidates: Vec<&str> = Vec::new();
-    if let Some(custom) = ytdlp_override.map(str::trim).filter(|s| !s.is_empty()) {
-        ytdlp_candidates.push(custom);
-    }
-    ytdlp_candidates.extend_from_slice(&[
-        "yt-dlp",
-        #[cfg(windows)]
-        "yt-dlp.exe",
-    ]);
-
-    let mut ffmpeg_candidates: Vec<&str> = Vec::new();
-    if let Some(custom) = ffmpeg_override.map(str::trim).filter(|s| !s.is_empty()) {
-        ffmpeg_candidates.push(custom);
-    }
-    ffmpeg_candidates.extend_from_slice(&[
-        "ffmpeg",
-        #[cfg(windows)]
-        "ffmpeg.exe",
-    ]);
-
     MediaToolsStatus {
-        ytdlp: find_command_path(&ytdlp_candidates),
-        ffmpeg: find_command_path(&ffmpeg_candidates),
+        ytdlp: crate::tools::detect_ytdlp_tool(ytdlp_override),
+        ffmpeg: crate::tools::detect_ffmpeg_tool(ffmpeg_override),
     }
 }
 

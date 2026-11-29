@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 license = "GPL-3.0"
 
@@ -43,3 +43,9 @@ md-5 = "0.10"
 fs2 = "0.4"
 wreq = { version = "0.16", default-features = false, features = ["webpki-roots", "tokio-rt", "stream", "gzip", "deflate", "brotli", "zstd", "socks"] }
 wreq-util = "0.2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
